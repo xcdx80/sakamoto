@@ -1,7 +1,9 @@
 /** Durable processing of already received library material. Never fetches bookmarks from Grok. */
+import { isDeepStrictEqual } from "node:util";
 import { processingBudget } from "./paid-work";
 import { readLinkedPdf } from "./pdf-source";
-import { registerLibraryProcessingHandlers } from "./processing-handlers";
+import { classifySavedSource } from "./classification";
+import { indexSavedSource } from "./indexing";
 import { db } from "./db";
 import { fetchArticle, type FetchResult } from "./fetch-article";
 import { wordCount, type Article } from "./article";
@@ -13,7 +15,7 @@ export type ProcessingJob = {
   sourceRevision: number;
   kind: string;
   target: string;
-  state: string;
+  state: "pending" | "running" | "retryable" | "blocked" | "terminal" | "complete" | "pdf_pending" | "cancelled";
   attempts: number;
   checkpoint: Record<string, unknown>;
   nextAttemptAt: string;
@@ -37,6 +39,19 @@ const jobOf = (r: Record<string, any>): ProcessingJob => ({
   error: r.error,
   resultItemId: r.result_item_id,
 });
+// Mirror claim_processing (migration 021) when reporting automatic retries.
+// Manual repairs and unresolved attempts cannot advance on a timer.
+const scheduledJob = `j.state in ('pending','retryable','blocked') and (
+  coalesce(j.checkpoint#>>'{processingBlock,code}','') not in ('configuration','reconciliation_required','duplicate_attempt')
+  or (j.checkpoint#>>'{processingBlock,code}'='reconciliation_required'
+      and j.checkpoint#>>'{processingBlock,operationId}' is not null
+      and not exists(select 1 from paid_attempts p where p.owner_id=j.user_id
+        and p.operation_id=j.checkpoint#>>'{processingBlock,operationId}' and p.status in ('reserved','uncertain')))
+)`;
+
+const dueJob = `((${scheduledJob} and j.next_attempt_at<=$2::timestamptz)
+  or (j.state='running' and j.lease_expires_at<=$2::timestamptz))`;
+
 export async function processingStatus(
   owner: string,
   args: { limit?: number; after?: string; sourceId?: string } = {},
@@ -46,17 +61,16 @@ export async function processingStatus(
     `select j.* from processing_jobs j where j.user_id=$1 and j.id>$2::bigint and ($4::text is null or j.source_id=$4) order by j.id limit $3`,
     [owner, /^\d+$/.test(args.after ?? "") ? args.after : "0", limit + 1, args.sourceId ?? null],
   );
-  registerLibraryProcessingHandlers(registerProcessingHandler);
   const budget = await processingBudget();
-  const installedKinds = ["link", ...handlers.keys()];
-  const allowedKinds = installedKinds.filter(kind => budget.allows(kind));
+  const installedKinds = configuredKinds();
+  const allowedKinds = installedKinds.filter(budget.allows);
   const readSummary = (localLinks:string) => db().query(`with local_links as materialized (${localLinks}) select
     count(*) filter(where j.state in ('pending','retryable','running','blocked') or j.id in(select job_id from local_links))::int as pending,
-    count(*) filter(where (j.kind=any($3::text[]) and ((j.state in ('pending','retryable','blocked') and (coalesce(j.checkpoint#>>'{processingBlock,code}','') not in ('configuration','reconciliation_required','duplicate_attempt') or (j.checkpoint#>>'{processingBlock,code}'='reconciliation_required' and j.checkpoint#>>'{processingBlock,operationId}' is not null and not exists(select 1 from paid_attempts p where p.owner_id=j.user_id and p.operation_id=j.checkpoint#>>'{processingBlock,operationId}' and p.status in ('reserved','uncertain')))) and j.next_attempt_at<=$2::timestamptz) or (j.state='running' and j.lease_expires_at<=$2::timestamptz))) or j.id in(select job_id from local_links))::int as ready,
+    count(*) filter(where (j.kind=any($3::text[]) and ${dueJob}) or j.id in(select job_id from local_links))::int as ready,
     count(*) filter(where j.id in(select job_id from local_links))::int as local_ready,
-    count(*) filter(where j.kind='link' and j.state in ('pending','retryable') and j.next_attempt_at<=$2::timestamptz)::int as free_ready,
+    count(*) filter(where j.kind='link' and ${dueJob})::int as free_ready,
     count(*) filter(where j.state='running' and j.lease_expires_at>$2::timestamptz)::int as running,
-    min(j.next_attempt_at) filter(where j.kind=any($3::text[]) and j.state in ('pending','retryable')) as next_ready_at,
+    min(j.next_attempt_at) filter(where j.kind=any($3::text[]) and ${scheduledJob}) as next_ready_at,
     count(*) filter(where j.state='complete' and not(j.kind='classification' and coalesce(a.data#>>'{processing,classification}','') in ('failed','paused')))::int as complete,
     count(*) filter(where j.state in ('terminal','pdf_pending','blocked') or (j.kind='classification' and a.data#>>'{processing,classification}' in ('failed','paused')))::int as attention,
     count(*) filter(where j.state in ('pending','retryable','blocked') and not(j.kind=any($4::text[])))::int as unavailable,
@@ -118,7 +132,18 @@ export function configureProcessing(options: {
   clock = options.now ?? (() => Date.now());
   fetchPage = options.fetchArticle ?? fetchArticle;
 }
-const handlers = new Map<string, ProcessingHandler>();
+const handlers = new Map<string, ProcessingHandler>([
+  ["link", linkedArticleHandler],
+  ["classification", classifySavedSource],
+  ["indexing", indexSavedSource],
+]);
+function configuredKinds() {
+  return [...handlers.keys()].filter(kind => {
+    if (kind === "classification") return Boolean(process.env.TYPESAFE_API_KEY);
+    if (kind === "indexing") return Boolean(process.env.GOOGLE_API_KEY);
+    return true;
+  });
+}
 export function registerProcessingHandler(
   kind: string,
   handler: ProcessingHandler,
@@ -184,12 +209,26 @@ function itemOf(a: Article) {
     processing: { classification: "pending", indexing: "pending" },
   };
 }
+// Compare the merged durable value, independent of key order and temporary blocks.
+function advancesCheckpoint(
+  initial: ProcessingJob["checkpoint"],
+  saved: ProcessingJob["checkpoint"],
+  patch: ProcessingOutcome["checkpoint"],
+) {
+  if (!patch || !Object.keys(patch).length) return false;
+  const before = { ...initial };
+  const after = { ...saved, ...patch };
+  delete before.processingBlock;
+  delete after.processingBlock;
+  const serialized = JSON.stringify(after);
+  return Buffer.byteLength(serialized) <= 16_000 && !isDeepStrictEqual(before, JSON.parse(serialized));
+}
+
 /** One bounded, awaited operation. Claims only work with an installed handler; no model calls in the link handler. */
 export async function processLibrary(
   owner: string,
   args: { limit?: number; retryJobId?: string; deadline?: number } = {},
 ) {
-  registerLibraryProcessingHandlers(registerProcessingHandler);
   const limit = Math.max(1, Math.min(48, Number(args.limit) || 4));
   const end = Math.min(Date.now() + 23_000, args.deadline ?? Infinity);
   if (args.retryJobId) {
@@ -206,10 +245,9 @@ export async function processLibrary(
   // A local repair batch never dispatches paid or external work alongside it.
   if(resolved)return {processed:resolved,finished:resolved,succeeded:resolved,failed:0,blocked:0,...(await processingStatus(owner))};
   let processed = 0;
-  let finished = 0;
   let succeeded = 0, failed = 0, blocked = 0;
   const budget = await processingBudget();
-  const allowedKinds = ["link", ...handlers.keys()].filter(kind => budget.allows(kind));
+  const allowedKinds = configuredKinds().filter(budget.allows);
   let claimedSlots = 0;
   const work = async () => {
    while (claimedSlots < limit && Date.now() < end) {
@@ -226,28 +264,27 @@ export async function processLibrary(
     if (job.state === "terminal") { failed++; continue; }
     const deadline = Math.min(end, Date.now() + 18_000),
       signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+    let savedCheckpoint = job.checkpoint;
     const checkpoint = async (value: Record<string, unknown>) => {
-      if (Buffer.byteLength(JSON.stringify(value)) > 16_000)
+      const patch = JSON.stringify(value);
+      if (Buffer.byteLength(patch) > 16_000)
         throw new Error("Checkpoint exceeds 16 KB.");
-      return (
-        (
-          await db().query(
-            `update processing_jobs j set checkpoint=(checkpoint - 'processingBlock') || $4::jsonb where j.user_id=$1 and j.id=$2::bigint and lease_token=$3 and state='running' and lease_expires_at>$5
-    and exists(select 1 from articles a where a.user_id=j.user_id and a.id=j.source_id and not a.deleted and a.source_revision=j.source_revision) returning id`,
-            [
-              owner,
-              job.id,
-              token,
-              JSON.stringify(value),
-              new Date(clock()).toISOString(),
-            ],
-          )
-        ).length > 0
+      const [saved] = await db().query(
+        `update processing_jobs j set checkpoint=(checkpoint - 'processingBlock') || $4::jsonb
+          where j.user_id=$1 and j.id=$2::bigint and lease_token=$3 and state='running' and lease_expires_at>$5
+            and exists(select 1 from articles a where a.user_id=j.user_id and a.id=j.source_id and not a.deleted
+              and a.source_revision=j.source_revision) returning checkpoint`,
+        [owner, job.id, token, patch, new Date(clock()).toISOString()],
       );
+      if (!saved) return false;
+      savedCheckpoint = saved.checkpoint;
+      return true;
     };
     let result: ProcessingOutcome;
     try {
-      result = await (handlers.get(job.kind) ?? linkedArticleHandler)({
+      const handler = handlers.get(job.kind);
+      if (!handler) throw new Error("Missing processing handler.");
+      result = await handler({
         owner,
         job,
         deadline,
@@ -264,10 +301,7 @@ export async function processLibrary(
     // advance its durable checkpoint and cannot publish a partial source.
     if (
       result.state === "continue" &&
-      (!result.checkpoint ||
-        !Object.keys(result.checkpoint).length ||
-        JSON.stringify(result.checkpoint) === JSON.stringify(job.checkpoint) ||
-        Buffer.byteLength(JSON.stringify(result.checkpoint)) > 16_000 ||
+      (!advancesCheckpoint(job.checkpoint, savedCheckpoint, result.checkpoint) ||
         result.article ||
         result.publication)
     )
@@ -286,7 +320,7 @@ export async function processLibrary(
             ]),
           ]
         : [];
-    const outcomeCheckpoint = { ...job.checkpoint, ...result.checkpoint };
+    const outcomeCheckpoint = { ...savedCheckpoint, ...result.checkpoint };
     if (result.state !== 'blocked') delete outcomeCheckpoint.processingBlock;
     const completed = await db().query(
       `select complete_processing($1,$2::bigint,$3,$4::timestamptz,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10::text[],$11::jsonb)`,
@@ -307,7 +341,7 @@ export async function processLibrary(
     if (completed[0]?.complete_processing) {
       if (result.state === 'blocked') blocked++;
       else if (['terminal','pdf_pending','retryable'].includes(result.state) || (result.state === 'complete' && ['failed','paused'].includes(String(result.publication?.status)))) failed++;
-      else if (result.state === 'complete') { succeeded++; finished++; }
+      else if (result.state === 'complete') succeeded++;
     }
    }
   };
@@ -315,11 +349,10 @@ export async function processLibrary(
   const lanes = await Promise.allSettled(Array.from({length:Math.min(24,limit)},work));
   if (lanes.some(result=>result.status==='rejected'))
     throw new Error('Processing interrupted; durable jobs and budget reservations are retained.');
-  return { processed, finished, succeeded, failed, blocked, ...(await processingStatus(owner)) };
+  return { processed, finished: succeeded, succeeded, failed, blocked, ...(await processingStatus(owner)) };
 }
 /** Cron stays bounded across owners as well as jobs. Its caller must authenticate the scheduler secret. */
 export async function processScheduled() {
-  registerLibraryProcessingHandlers(registerProcessingHandler);
   const deadline = Date.now() + 45_000;
   const unavailable: string[] = [];
   let processed = 0;
@@ -329,9 +362,9 @@ export async function processScheduled() {
  (select max(previous.updated_at) from processing_jobs previous where previous.user_id=j.user_id and previous.attempts>0) as last_attempt
  from processing_jobs j join articles a on a.user_id=j.user_id and a.id=j.source_id
  where not a.deleted and a.source_revision=j.source_revision and j.kind=any($1::text[]) and not(j.user_id=any($3::text[])) and
- ((j.state in ('pending','retryable','blocked') and j.next_attempt_at<=$2) or (j.state='running' and j.lease_expires_at<=$2))
+ ${dueJob}
  group by j.user_id order by last_attempt nulls first,j.user_id limit 1`,
-      [["link", ...handlers.keys()], new Date(clock()).toISOString(), unavailable],
+      [configuredKinds(), new Date(clock()).toISOString(), unavailable],
     );
     if (!next) [next] = await db().query(`select owners.user_id from
     (select distinct user_id from processing_jobs where kind='link' and state in ('terminal','pdf_pending','pending','retryable') and not(user_id=any($1::text[]))) owners

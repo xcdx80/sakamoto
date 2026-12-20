@@ -28,17 +28,24 @@ export function evidenceFilterParameters(
 export async function savedEvidenceIsCurrent(
   owner: string,
   evidence: Evidence[],
-  filters: EvidenceFilters,
+  filters: EvidenceFilters & { selectedSourceIds?: readonly string[] },
 ) {
   if (!evidence.length) return true;
+  const passages = evidence.map(({ itemId, sourceRevision, address, excerpt, title, author, originalUrl }) =>
+    ({ itemId, sourceRevision, address, excerpt, title, author, originalUrl }));
   const matches = await db().query(
     `with eligible as (${ELIGIBLE_SAVED_PASSAGES_SQL})
-    select source from jsonb_array_elements($5::jsonb) source where exists (
+    select 1 from jsonb_array_elements($5::jsonb) source where exists (
       select 1 from eligible p where p.source_id=source->>'itemId'
       and p.source_revision=(source->>'sourceRevision')::integer
       and p.address=source->'address' and p.text=source->>'excerpt'
+      and p.original_url is not distinct from source->>'originalUrl'
+      and (case when $6 then left(p.data->>'author',200) else p.data->>'author' end)
+        is not distinct from source->>'author'
+      and coalesce(case when $6 then nullif(left(p.data->>'title',500),'') else p.data->>'title' end,'Untitled')
+        =source->>'title'
     )`,
-    [...evidenceFilterParameters(owner, filters), JSON.stringify(evidence)],
+    [...evidenceFilterParameters(owner, filters), JSON.stringify(passages), !!filters.selectedSourceIds],
   );
   return matches.length === evidence.length;
 }

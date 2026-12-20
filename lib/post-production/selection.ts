@@ -1,4 +1,4 @@
-import type { CatalogFramework, PostCatalog, SignalId } from "./catalog";
+import type { CatalogFramework, PostCatalog } from "./catalog";
 import { authorIdeaSupportsSignal } from "./intent";
 import type { EvidenceSignal, FrameworkRecommendation, ProductionBrief, ProductionHistory } from "./types";
 
@@ -125,13 +125,4 @@ export function recommendFrameworks(
   preference?: { frameworkId: string | null; hookPatternId: string | null },
 ): FrameworkRecommendation[] {
   return evaluateFrameworks(catalog, brief, signals, history, preference).recommendations;
-}
-
-/** Unknown IDs never select a fallback framework. */
-export function findFramework(catalog: PostCatalog, id: string): CatalogFramework | undefined {
-  return catalog.frameworks.find(framework => framework.id === id);
-}
-
-export function isKnownSignal(catalog: PostCatalog, signal: string): signal is SignalId {
-  return catalog.signals.some(item => item.id === signal);
 }

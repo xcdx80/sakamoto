@@ -8,7 +8,6 @@ import { spring } from "@/components/motion/tokens";
 import { Show, SignInButton } from "@clerk/nextjs";
 import { Check, Copy, Download, Trash2, X } from "lucide-react";
 import { cmp } from "@/lib/anchor";
-import { undash } from "@/lib/article";
 import { stopGloss } from "@/lib/ask";
 import { useGlosses, useHighlights, useStore, type Gloss, type Highlight, type Turn } from "@/lib/store";
 import { ACTIONS } from "@/lib/actions";

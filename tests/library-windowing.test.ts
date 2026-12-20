@@ -114,3 +114,129 @@ test('the final typed post query retries after an earlier search temporarily occ
   assert.equal(observed!.matchedItemIds?.has('outdated-continuation'),false);assert.equal(observed!.searchError,'');
  }finally{root.unmount();globalThis.fetch=nativeFetch;useStore.getState().activateAccount(null)}
 });
+
+test('a post search hides obsolete matches while the same query runs on changed saved text', async () => {
+  const { createElement } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { useLibraryThreads } = await import('../lib/library-threads-client');
+  const { useStore } = await import('../lib/store');
+  const saved = { id: 'revision-post', title: 'First', origin: 'paste' as const, contentType: 'post' as const, words: 1, addedAt: 1 };
+  useStore.getState().activateAccount('revision-search');
+  useStore.setState({ syncReady: true, library: [{ ...saved, sourceRevision: 1 }] });
+  const nativeFetch = globalThis.fetch;
+  let pending: ((response: Response) => void) | undefined;
+  let first = true;
+  globalThis.fetch = async (_url, init) => {
+    if (init?.method !== 'POST') return Response.json({ groups: [], postItemIds: [saved.id] });
+    if (first) {
+      first = false;
+      return Response.json({ matchedItemIds: [saved.id] });
+    }
+    return new Promise(resolve => { pending = resolve });
+  };
+  const Graph = () => {
+    const { searching, matchedItemIds } = useLibraryThreads('First');
+    return createElement('span', null, matchedItemIds?.has(saved.id) ? 'matched' : searching ? 'searching' : 'empty');
+  };
+  const host = document.getElementById('root')!;
+  const root = createRoot(host);
+  try {
+    root.render(createElement(Graph));
+    await until(() => host.textContent === 'matched', 300);
+    useStore.setState({ library: [{ ...saved, title: 'Changed', sourceRevision: 2 }] });
+    await until(() => Boolean(pending), 300);
+    assert.equal(host.textContent, 'searching');
+    pending!(Response.json({ matchedItemIds: [] }));
+    await until(() => host.textContent === 'empty');
+  } finally {
+    root.unmount();
+    globalThis.fetch = nativeFetch;
+    useStore.getState().activateAccount(null);
+  }
+});
+
+async function mountEvidenceSearch(t: import('node:test').TestContext) {
+  const { createElement } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { flushSync } = await import('react-dom');
+  const { EvidenceSearch } = await import('../components/library/EvidenceSearch');
+  const { useStore } = await import('../lib/store');
+  const { EMBEDDING_CONTRACT } = await import('../lib/retrieval-contract');
+  const owner = 'passage-search';
+  const host = document.getElementById('root')!;
+  const root = createRoot(host);
+  const nativeFetch = globalThis.fetch;
+  t.after(() => {
+    root.unmount();
+    globalThis.fetch = nativeFetch;
+    useStore.getState().activateAccount(null);
+  });
+  useStore.getState().activateAccount(owner);
+  const render = (query: string) => flushSync(() => root.render(createElement(EvidenceSearch, { owner, options: { query } })));
+  render('Vega');
+  const search = () => host.querySelector('button')!.dispatchEvent(new browser.Event('click', { bubbles: true }));
+  const response = (results: unknown[]) => Response.json({
+    results, mode: 'lexical', semanticStatus: 'pending', contract: EMBEDDING_CONTRACT,
+  });
+  return { host, render, search, response };
+}
+
+test('a failed saved passage retry does not display a previous successful search', async t => {
+  const { host, search, response } = await mountEvidenceSearch(t);
+  globalThis.fetch = async () => response([]);
+  search();
+  await until(() => !!host.querySelector('[role="status"]'));
+  globalThis.fetch = async () => Response.json({ error: 'Offline' }, { status: 503 });
+  search();
+  await until(() => !!host.querySelector('[role="alert"]'));
+  assert.equal(host.querySelector('[role="alert"]')?.textContent, 'Offline');
+  assert.equal(host.querySelector('[role="status"]'), null);
+});
+
+test('a bare PDF source URL leaves reader links and other saved passages available', async t => {
+  const { host, search, response } = await mountEvidenceSearch(t);
+  globalThis.fetch = async () => response(['example.org/file.pdf', 'https://example.org/other.pdf', null].map((originalUrl, i) => ({
+    itemId: 'scope' + i, sourceRevision: 1, title: 'Calibration ' + i, contentType: 'document', excerpt: 'Use Vega',
+    address: { blockId: 'b1', start: 0, end: 8, offsetUnit: 'unicode-code-point' },
+    readUrl: '/read/scope' + i + '?passage=b1&revision=1', originalUrl, score: 1, lexical: true, semantic: false,
+  })));
+  search();
+  await until(() => !!host.querySelector('[role="alert"], [role="status"]'));
+  assert.match(host.querySelector('[role="status"]')?.textContent ?? '', /3 saved passages/);
+  assert.equal(host.querySelector('a[href="/read/scope0?passage=b1&revision=1"]')?.textContent, 'Calibration 0');
+  assert.deepEqual([...host.querySelectorAll('a[target="_blank"]')].map(link => link.getAttribute('href')), ['https://example.org/other.pdf']);
+});
+
+test('a saved passage search rejects a malformed title before rendering a link', async t => {
+  const { host, search, response } = await mountEvidenceSearch(t);
+  globalThis.fetch = async () => response([{
+    itemId: 'scope', sourceRevision: 1, title: null, contentType: 'document', excerpt: 'Use Vega',
+    address: { blockId: 'b1', start: 0, end: 8, offsetUnit: 'unicode-code-point' },
+    readUrl: '/read/scope?passage=b1&revision=1', score: 1, lexical: true, semantic: false,
+  }]);
+  search();
+  await until(() => !!host.querySelector('[role="alert"], [role="status"]'));
+  assert.equal(host.querySelector('[role="alert"]')?.textContent, 'Invalid search response.');
+  assert.equal(host.querySelector('a'), null);
+});
+
+test('editing a search cancels its request and ignores late results after a new search', async t => {
+  const { host, render, search, response } = await mountEvidenceSearch(t);
+  let signal: AbortSignal | null | undefined;
+  let release!: (res: Response) => void;
+  globalThis.fetch = async (_url, init) => {
+    signal = init?.signal;
+    return new Promise(resolve => { release = resolve });
+  };
+  search();
+  await until(() => !!signal);
+  render('Polaris');
+  assert.equal(signal?.aborted, true);
+  globalThis.fetch = async () => Response.json({ error: 'Offline' }, { status: 503 });
+  search();
+  await until(() => !!host.querySelector('[role="alert"]'));
+  release(response([]));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(host.querySelector('[role="alert"]')?.textContent, 'Offline');
+  assert.equal(host.querySelector('[role="status"]'), null);
+});

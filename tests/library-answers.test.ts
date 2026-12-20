@@ -814,3 +814,46 @@ test("canceling a genuinely dispatched Luna request retains its ambiguous reserv
     ["uncertain"],
   );
 });
+
+test("a named author's material can supply a matching passage without the author name in the text", async () => {
+  await save("survey", "Survey glacier movement with fixed markers.", { author: "Mira Chen" });
+  await save("unrelated", "A short travel diary.", { author: "Mira Chen" });
+  await save("unmatched-author", "Survey glacier movement near the coast.", { author: "Miriam" });
+  await save("other-owner", "Survey glacier movement with private readings.", { author: "Mira Chen" }, "other-reader");
+  globalThis.fetch = async () => stream({
+    status: "answered", claims: [{ text: "Use fixed markers.", citations: ["E1"] }], gaps: [],
+  });
+  const answer = await (await ask(request({ query: "What does Mira’s glacier checklist recommend?", semantic: false }))).json();
+  assert.equal(answer.status, "answered");
+  assert.deepEqual(answer.matches.map((item: { itemId: string }) => item.itemId), ["survey"]);
+  assert.equal(answer.citations[0].author, "Mira Chen");
+});
+
+test("a change in source attribution during generation invalidates the answer even if the passage stayed the same", async () => {
+  const id = "attribution", text = "Canopy depth varies with elevation.";
+  await save(id, text, { author: "Noor" });
+  globalThis.fetch = async () => {
+    await save(id, text, { author: "June" });
+    return stream({ status: "answered", claims: [{ text: "Noor describes changes with elevation.", citations: ["E1"] }], gaps: [] });
+  };
+  const answer = await (await ask(request({ query: "Canopy depth", semantic: false }))).json();
+  assert.equal(answer.status, "stale");
+  assert.deepEqual(answer.citations, []);
+  assert.deepEqual(answer.matches, []);
+});
+
+test("a comparison can use complementary passages when neither contains a majority of the question", async () => {
+  await save("rain-ledger", "Forest canopy rainfall is recorded with gauges.");
+  await save("sun-ledger", "Desert surface sunlight is recorded with radiometers.");
+  await save("field-guide", "Field methods compare canopy measurements across plots.");
+  await save("irrelevant", "The forest surface needs cleaning.");
+  globalThis.fetch = async () => stream({ status: "answered", claims: [
+    { text: "The notes describe gauges and radiometers.", citations: ["E1", "E2"] },
+  ], gaps: [] });
+  const answer = await (await ask(request({
+    query: "Compare forest canopy rainfall measurements and desert surface sunlight readings.", semantic: false,
+  }))).json();
+  assert.equal(answer.status, "answered");
+  assert.deepEqual(answer.citations.map((item: { itemId: string }) => item.itemId).sort(), ["rain-ledger", "sun-ledger"]);
+  assert.deepEqual(answer.matches.map((item: { itemId: string }) => item.itemId).sort(), ["rain-ledger", "sun-ledger"]);
+});

@@ -202,7 +202,7 @@ function importedText(input: string, suppliedTitle?: string): { title?: string; 
   const source = undash(input.replace(/\r/g, "")).replace(/^\n+|\n+$/g, "");
   const tree = markdownTree(source);
   const formatted = tree.children.some(node => node.type !== "paragraph" || node.children.some(child => child.type !== "text"));
-  if (!formatted) return parseMarkdown(input, { title: suppliedTitle, takeTitle: true });
+  if (!formatted) return parseMarkdown(input, suppliedTitle);
   let title = suppliedTitle;
   let body = source;
   const first = tree.children[0];
@@ -214,9 +214,6 @@ function importedText(input: string, suppliedTitle?: string): { title?: string; 
   const blocks = body.split(/\n\s*\n/).filter(text => text.trim()).map((text, i): Block => ({ id: `b${i + 1}`, type: "p", runs: [{ text }] }));
   return { title, blocks };
 }
-
-/** Markdown into blocks, nothing taken as the title. Used for PDF pages read by a vision model. */
-export const markdownBlocks = (md: string): Block[] => parseMarkdown(md, { takeTitle: false }).blocks;
 
 /** A Markdown table: a row of cells, a |---| rule, then more rows. */
 function tableOf(chunk: string): Block | null {
@@ -237,10 +234,9 @@ function tableOf(chunk: string): Block | null {
   return { id: "", type: "table", runs: [], rows: rows.map((r) => [...r, ...Array(cols - r.length).fill("")]), head: true };
 }
 
-function parseMarkdown(input: string, opts: { title?: string; takeTitle: boolean }): { title?: string; blocks: Block[] } {
+function parseMarkdown(input: string, title?: string): { title?: string; blocks: Block[] } {
   const text = undash(input.replace(/\r/g, "")).trim();
   const chunks = text.split(/\n\s*\n/).map((c) => c.trim()).filter(Boolean);
-  let title = opts.title;
   const blocks: Block[] = [];
   let i = 0;
   const id = () => `b${++i}`;
@@ -251,7 +247,7 @@ function parseMarkdown(input: string, opts: { title?: string; takeTitle: boolean
     if (!chunk || /^(-{3,}|\*{3,})$/.test(chunk)) continue;
     const h = chunk.match(/^(#{1,6})\s+(.+)$/);
     if (h) {
-      if (opts.takeTitle && !title && h[1].length === 1) {
+      if (!title && h[1].length === 1) {
         title = unescapeMd(h[2].trim());
         continue;
       }
@@ -280,7 +276,7 @@ function parseMarkdown(input: string, opts: { title?: string; takeTitle: boolean
     }
     const joined = chunk.replace(/\s*\n\s*/g, " ");
     // A short first line with no terminal punctuation reads as a title.
-    if (opts.takeTitle && !title && blocks.length === 0 && joined.length < 120 && !/[.!?]$/.test(joined)) {
+    if (!title && blocks.length === 0 && joined.length < 120 && !/[.!?]$/.test(joined)) {
       title = unescapeMd(joined);
       continue;
     }

@@ -117,130 +117,28 @@ export type Book = {
   sample: boolean;
 };
 
-/* ---------- looks ---------- */
-
-/** FNV-1a, then a small PRNG: the same id always gives the same book. */
-export function hash(s: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
-
-export function rng(seed: number) {
-  let a = seed || 1;
-  return () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-export type SpineStyle = "bands" | "label" | "sans" | "foil";
-
-export type Look = {
-  color: string;
-  /** Text and rules on the cloth. */
-  fg: string;
-  light: boolean;
-  style: SpineStyle;
-  w: number;
-  h: number;
-  hue: number;
-};
-
-const STYLES: SpineStyle[] = ["bands", "label", "sans", "foil"];
-
-function luminance(hex: string) {
-  const n = parseInt(hex.slice(1), 16);
-  const [r, g, b] = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => {
-    const c = v / 255;
-    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-function hueOf(hex: string) {
-  const n = parseInt(hex.slice(1), 16);
-  const [r, g, b] = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => v / 255);
-  const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
-  if (max - min < 0.08) return 400 + luminance(hex) * 100; // greys after the rainbow
-  const d = max - min;
-  const h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
-  return (h * 60 + 360 + 20) % 360; // start the rainbow at red
-}
-
-const looks = new Map<string, Look>();
-
-export function lookOf(b: Pick<Book, "id" | "topic" | "minutes">): Look {
-  const key = `${b.id}:${b.topic}:${b.minutes}`;
-  const hit = looks.get(key);
-  if (hit) return hit;
-  const r = rng(hash(b.id));
-  const shades = TOPIC[b.topic].shades;
-  // Mostly the base and deep cloths; the light and pale ones now and then, for rhythm.
-  const pick = r();
-  const color = shades[pick < 0.38 ? 0 : pick < 0.7 ? 2 : pick < 0.88 ? 1 : 3];
-  const light = luminance(color) > 0.3;
-  const look: Look = {
-    color,
-    fg: light ? "#2a2520" : "#f6efe2",
-    light,
-    style: STYLES[Math.floor(r() * STYLES.length)],
-    w: Math.round(Math.min(74, Math.max(30, 22 + Math.sqrt(b.minutes) * 4.8))),
-    h: Math.round(204 + r() * 54),
-    hue: hueOf(color),
-  };
-  looks.set(key, look);
-  return look;
-}
-
-/* ---------- pictures ---------- */
-
-export const topicArtSrc = (k: TopicKey) => `/library/topics/${k === "ai-engineering" ? "ai" : k === "distribution" ? "business" : k}.webp`;
 export const iconSrc = (k: TopicKey | TagKey) => `/library/icons/${k === "ai-engineering" ? "ai" : k === "distribution" ? "business" : k}.webp`;
 
 /* ---------- shelving ---------- */
 
-export type Sort = "topic" | "recent" | "title" | "color" | "length";
-
-export const SORTS: { key: Sort; label: string }[] = [
+export const SORTS = [
   { key: "recent", label: "Recent" },
   { key: "title", label: "Title" },
   { key: "topic", label: "Topic" },
   { key: "length", label: "Length" },
-];
+] as const;
 
+export type Sort = (typeof SORTS)[number]["key"];
+const titleOrder = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 const TOPIC_ORDER = Object.fromEntries(TOPICS.map((t, i) => [t.key, i])) as Record<TopicKey, number>;
 
 export function sortBooks(books: Book[], sort: Sort): Book[] {
   const by = [...books];
   if (sort === "topic") by.sort((a, b) => TOPIC_ORDER[a.topic] - TOPIC_ORDER[b.topic] || a.added - b.added);
   if (sort === "recent") by.sort((a, b) => b.added - a.added || Number(Boolean(a.linked))-Number(Boolean(b.linked)) || a.id.localeCompare(b.id));
-  if (sort === "title") by.sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base", numeric: true }));
-  if (sort === "color") by.sort((a, b) => lookOf(a).hue - lookOf(b).hue || lookOf(a).h - lookOf(b).h);
+  if (sort === "title") by.sort((a, b) => titleOrder.compare(a.title, b.title));
   if (sort === "length") by.sort((a, b) => a.minutes - b.minutes);
   return by;
-}
-
-/** The label on the shelf under the first book of each run: a topic, a month or a length. */
-export function groupOf(b: Book, sort: Sort): { key: string; label: string; icon?: TopicKey | TagKey } | null {
-  if (sort === "topic") return { key: b.topic, label: TOPIC[b.topic].name, icon: b.topic };
-  if (sort === "recent") {
-    const label = new Date(b.added).toLocaleDateString("en-GB", { month: "long", year: "numeric" });
-    return { key: label, label };
-  }
-  if (sort === "length") {
-    if (b.minutes < 10) return { key: "quick", label: "Under 10 min", icon: "quick" };
-    if (b.minutes < 30) return { key: "sitting", label: "One sitting" };
-    return { key: "long", label: b.minutes < 60 ? "An evening" : "A weekend", icon: "long" };
-  }
-  return null;
 }
 
 /* ---------- tags you can filter by ---------- */
@@ -255,8 +153,6 @@ export const TAGS: { key: TagKey; label: string; test: (b: Book) => boolean }[] 
   { key: "long", label: "Long reads", test: (b) => b.minutes >= 45 },
   { key: "agent", label: "From your agent", test: (b) => b.agent },
 ];
-
-export const tagsOf = (b: Book) => TAGS.filter((t) => t.key !== "agent" && t.test(b));
 
 export type LibraryFilters = {
   postMatches?: ReadonlySet<string>;
@@ -361,36 +257,8 @@ export function projectLibrary(input: Parameters<typeof toLibraryBooks>[0] & {ac
 
 export const fmtMinutes = (m: number) => (m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`);
 
-export const hostOf = (url?: string) => {
-  if (!url) return undefined;
-  try {
-    return new URL(url).hostname.replace(/^www\./, "");
-  } catch {
-    return undefined;
-  }
-};
-
 /** A year from what an importer found ("2019", an ISO date), when it is a plausible one. */
 export function yearOf(published?: string): number | undefined {
   const y = Number(published?.match(/\b(1[5-9]\d\d|20\d\d)\b/)?.[1]);
   return y && y <= new Date().getFullYear() + 1 ? y : undefined;
-}
-
-/* ---------- what the classifier returns ---------- */
-
-export type Shelving = { topic: TopicKey; tags: string[]; scene?: string };
-
-/** Tags: a few short lowercase words, never the topic's own name. */
-export function cleanTags(v: unknown, topic: TopicKey): string[] {
-  if (!Array.isArray(v)) return [];
-  const name = TOPIC[topic].name.toLowerCase();
-  const out: string[] = [];
-  for (const t of v) {
-    if (typeof t !== "string") continue;
-    const s = t.toLowerCase().replace(/[^a-z0-9 &+.-]/g, "").replace(/\s+/g, " ").trim();
-    if (s.length > 32) continue;
-    if (s && s !== name && !out.includes(s)) out.push(s);
-    if (out.length === 3) break;
-  }
-  return out;
 }

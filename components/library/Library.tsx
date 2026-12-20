@@ -63,6 +63,11 @@ export function Library() {
   const [fresh, setFresh] = useState<Set<string>>(() => new Set());
   const searchRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
+  const evidenceFilters = {
+    ...(contentType ? { contentType } : {}),
+    ...(only ? { topic: only } : {}),
+    ...(tag ? { tags: [tag] } : {}),
+  };
   const filterKey = JSON.stringify([q, only, status, tag, contentType, sort]);
   const previousFilter = useRef(filterKey);
   useLayoutEffect(() => {
@@ -85,12 +90,20 @@ export function Library() {
 
   const [wave, setWave] = useState<Wave | null>(null);
   const waveTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const freshTimers = useRef(new Set<ReturnType<typeof setTimeout>>());
   const closeWave = useCallback(() => {
     clearTimeout(waveTimer.current);
     setWave((w) => w && { ...w, leaving: true });
     waveTimer.current = setTimeout(() => setWave(null), 240);
   }, []);
-  useEffect(() => () => clearTimeout(waveTimer.current), []);
+  useEffect(() => {
+    const timers = freshTimers.current;
+    return () => {
+      clearTimeout(waveTimer.current);
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
 
   // Signed in, the shelf is checked every few seconds while it's open, so an agent's saves arrive as you look.
   useEffect(() => watchShelf(), []);
@@ -112,15 +125,20 @@ export function Library() {
       known.current = ids;
       return;
     }
-    const added = [...ids].filter((id) => !known.current!.has(id));
+    const previous = known.current;
     known.current = ids;
+    const added = library.filter(item => !previous.has(item.id));
     if (!added.length) return;
-    setFresh((f) => new Set([...f, ...added]));
-    // Each arrival's own timer, so a quick run of imports never leaves the early ones marked.
-    for (const id of added) setTimeout(() => setFresh((f) => (f.has(id) ? new Set([...f].filter((x) => x !== id)) : f)), 2600);
+    const batch = new Set(added.map(item => item.id));
+    setFresh(current => new Set([...current, ...batch]));
+    // A batch of arrivals shares one expiry, even for a large bookmark import.
+    const timer = setTimeout(() => {
+      freshTimers.current.delete(timer);
+      setFresh(current => new Set([...current].filter(id => !batch.has(id))));
+    }, 2600);
+    freshTimers.current.add(timer);
 
-    // And they gather on the arrivals card: one card per run, kept open while more keep coming.
-    const items = library.filter((x) => added.includes(x.id) && x.origin !== "sample");
+    const items = added.filter(item => item.origin !== "sample");
     if (!items.length) return;
     const byAgent = items.find((x) => x.addedBy === "agent");
     setWave((w) => {
@@ -137,6 +155,12 @@ export function Library() {
 
   const projection = useMemo(() => projectLibrary({ library, progress, highlights, hydrated, hiddenSamples: prefs.hiddenSamples, threads: threads.index, account, syncReady }), [library, progress, highlights, hydrated, prefs.hiddenSamples, threads.index, account, syncReady]);
   const {books,ready} = projection;
+
+  const arrivals = useMemo(() => {
+    if (!wave) return [];
+    const byId = new Map(books.map(book => [book.id, book]));
+    return wave.ids.flatMap(id => byId.get(id) ?? []);
+  }, [books, wave]);
 
   const sorted = useMemo(() => sortBooks(books, sort), [books, sort]);
   const visible = useMemo(() => filterBooks(sorted, { query: q, topic: only, status, tag, contentType, postMatches: threads.matchedItemIds }), [sorted, q, only, status, tag, contentType, threads.matchedItemIds]);
@@ -277,9 +301,9 @@ export function Library() {
           </div>
         </section>
 
-        {account && <LibraryAnswer key={account} owner={account} filters={{...(contentType?{contentType}:{}),...(only?{topic:only}:{}),...(tag?{tags:[tag]}:{})}} />}
+        {account && <LibraryAnswer key={account} owner={account} filters={evidenceFilters} />}
 
-        {account && q.trim() && <EvidenceSearch owner={account} options={{query:q,...(contentType?{contentType}:{}),...(only?{topic:only}:{}),...(tag?{tags:[tag]}:{})}} />}
+        {account && q.trim() && <EvidenceSearch owner={account} options={{ query: q, ...evidenceFilters }} />}
 
         <div ref={resultsRef} className="content-results">
           <p role="status" aria-live="polite">{ready ? <><b>{visible.length}</b> {filtered ? `of ${stats.count} ` : ""}{visible.length === 1 ? "item" : "items"}{only ? ` in ${TOPIC[only].name}` : ""}</> : "Loading your library…"}</p>
@@ -306,7 +330,7 @@ export function Library() {
 
       {selected && <ContentDetails key={selected.id} book={selected} onClose={() => setManage(null)} onShelve={(b, patch) => shelveItem(b.id, patch)} onRemove={remove} />}
       {wave && (
-        <Arrivals wave={wave} books={wave.ids.flatMap((id) => books.find((b) => b.id === id) ?? [])} onClose={closeWave}
+        <Arrivals wave={wave} books={arrivals} onClose={closeWave}
           onShow={() => { closeWave(); setAdding(null); clearFilters(); setSort("recent"); }}
           onRemove={() => {
             closeWave();

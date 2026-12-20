@@ -5,5 +5,5 @@ export const EMBEDDING_CONTRACT = {
   promptVersion: "search-prefix-v1",
   chunkVersion: "block-600-overlap-80-v1",
 } as const;
-export const INDEX_CONTRACT =
-  "gemini-embedding-2:768:search-prefix-v1:block-600-overlap-80-v1";
+const { model, dimensions, promptVersion, chunkVersion } = EMBEDDING_CONTRACT;
+export const INDEX_CONTRACT = `${model}:${dimensions}:${promptVersion}:${chunkVersion}` as const;

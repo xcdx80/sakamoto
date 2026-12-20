@@ -3,6 +3,32 @@ import { embedText } from "./google-embeddings";
 import { EMBEDDING_CONTRACT, INDEX_CONTRACT } from "./retrieval-contract";
 import { PaidWorkError, isProcessingBlock } from "./paid-work";
 import type { ProcessingContext, ProcessingOutcome } from "./processing";
+
+function interruptedIndexing(
+  { job, signal, deadline }: ProcessingContext,
+  completed: number,
+  cause: unknown,
+): ProcessingOutcome {
+  const failure = cause instanceof PaidWorkError ? cause : undefined;
+  const error = failure?.message ?? "Embedding interrupted; potentially billed work remains reserved.";
+  // A provider timeout is a failed attempt even when it coincides with the job deadline.
+  const plannedAbort = signal.aborted && cause === signal.reason && Date.now() >= deadline;
+  const deferred = failure?.code === "dispatch_deferred";
+  if ((plannedAbort || deferred) && completed > Number(job.checkpoint.completed ?? 0))
+    return { state: "continue", error, checkpoint: { completed } };
+  if (failure && (deferred || isProcessingBlock(cause)))
+    return {
+      state: "blocked",
+      error,
+      checkpoint: { completed, processingBlock: { code: failure.code, operationId: failure.operationId } },
+    };
+  return {
+    state: failure?.code === "provider_rejected" ? "terminal" : "retryable",
+    error,
+    checkpoint: { completed },
+  };
+}
+
 /** Reuses paid vectors across retries/revisions. Only the engine's fenced publication makes them eligible. */
 export async function indexSavedSource(
   context: ProcessingContext,
@@ -21,76 +47,55 @@ export async function indexSavedSource(
   if (!source)
     return { state: "terminal", error: "Source is no longer eligible." };
   const passages = await db().query(
-    `select p.*,e.embedding is not null as cached from saved_passages p left join passage_embeddings e on e.user_id=p.user_id and e.contract=$4 and e.content_fingerprint=p.content_fingerprint where p.user_id=$1 and p.source_id=$2 and p.source_revision=$3 order by p.ordinal`,
+    `select p.content_fingerprint,count(*)::int as copies,
+      min(p.input) filter (where e.content_fingerprint is null) as input
+     from saved_passages p
+     left join passage_embeddings e on e.user_id=p.user_id and e.contract=$4
+       and e.content_fingerprint=p.content_fingerprint
+     where p.user_id=$1 and p.source_id=$2 and p.source_revision=$3
+     group by p.content_fingerprint order by min(p.ordinal)`,
     [owner, job.sourceId, job.sourceRevision, INDEX_CONTRACT],
   );
-  const available = new Set(
-    passages.filter((p) => p.cached).map((p) => p.content_fingerprint),
-  );
-  const missing = passages.filter(p=>!p.cached);
-  let completed = passages.length - missing.length;
-  for (const passage of missing) {
-    if (available.has(passage.content_fingerprint)) { completed++; continue; }
+  // One paid input can complete multiple identical passages. Cached groups
+  // contribute to the checkpoint without transferring their text again.
+  let completed = passages.reduce((sum, row) => row.input === null ? sum + row.copies : sum, 0);
+  for (const passage of passages) {
+    if (passage.input === null) continue;
     if (signal.aborted || Date.now() + 10_500 >= deadline)
-      return {
-        state:
-          completed > Number(job.checkpoint.completed ?? 0)
-            ? "continue"
-            : "blocked",
-        error: "Indexing checkpoint saved; resume processing to continue.",
-        checkpoint: { completed, ...(completed > Number(job.checkpoint.completed ?? 0) ? {} : {processingBlock:{code:'dispatch_deferred'}}) },
-      };
+      return interruptedIndexing(context, completed, new PaidWorkError(
+        "dispatch_deferred",
+        "Indexing checkpoint saved; resume processing to continue.",
+      ));
     if (!(await checkpoint({ completed })))
       return {
         state: "terminal",
         error: "Indexing lease or source revision is no longer current.",
       };
-    if (!available.has(passage.content_fingerprint)) {
-      try {
-        const vector = await embedText(
+    try {
+      const vector = await embedText(
+        owner,
+        passage.input,
+        `index:${job.sourceId.slice(0, 80)}:${passage.content_fingerprint}`,
+        signal,
+        deadline,
+      );
+      await db().query(
+        `insert into passage_embeddings(user_id,contract,content_fingerprint,model,dimensions,prompt_version,chunk_version,embedding) values($1,$2,$3,$4,$5,$6,$7,$8::public.vector) on conflict do nothing`,
+        [
           owner,
-          passage.input,
-          `index:${job.sourceId.slice(0, 80)}:${passage.content_fingerprint}`,
-          signal,
-          deadline,
-        );
-        await db().query(
-          `insert into passage_embeddings(user_id,contract,content_fingerprint,model,dimensions,prompt_version,chunk_version,embedding) values($1,$2,$3,$4,$5,$6,$7,$8::public.vector) on conflict do nothing`,
-          [
-            owner,
-            INDEX_CONTRACT,
-            passage.content_fingerprint,
-            EMBEDDING_CONTRACT.model,
-            EMBEDDING_CONTRACT.dimensions,
-            EMBEDDING_CONTRACT.promptVersion,
-            EMBEDDING_CONTRACT.chunkVersion,
-            JSON.stringify(vector),
-          ],
-        );
-        available.add(passage.content_fingerprint);
-      } catch (error) {
-        // Only the job's own planned abort can yield healthy progress here.
-        // Provider rejections, transport failures and the per-call timeout keep
-        // their failure allowance even if the job deadline has since passed.
-        const continuing =
-          ((signal.aborted && error === signal.reason && Date.now() >= deadline) || (error instanceof PaidWorkError && error.code==='dispatch_deferred')) &&
-          completed > Number(job.checkpoint.completed ?? 0);
-        return {
-          state: isProcessingBlock(error) ? "blocked" : continuing
-            ? "continue"
-            : error instanceof PaidWorkError &&
-                error.code === "provider_rejected"
-              ? "terminal"
-              : error instanceof PaidWorkError && error.code==='dispatch_deferred' ? 'blocked' : "retryable",
-          error:
-            error instanceof PaidWorkError
-              ? error.message
-              : "Embedding interrupted; potentially billed work remains reserved.",
-          checkpoint: { completed, ...((isProcessingBlock(error) || error instanceof PaidWorkError && error.code==='dispatch_deferred') ? {processingBlock:{code:error.code,operationId:error.operationId}} : {}) },
-        };
-      }
+          INDEX_CONTRACT,
+          passage.content_fingerprint,
+          EMBEDDING_CONTRACT.model,
+          EMBEDDING_CONTRACT.dimensions,
+          EMBEDDING_CONTRACT.promptVersion,
+          EMBEDDING_CONTRACT.chunkVersion,
+          JSON.stringify(vector),
+        ],
+      );
+    } catch (error) {
+      return interruptedIndexing(context, completed, error);
     }
-    completed++;
+    completed += passage.copies;
   }
   return {
     state: "complete",

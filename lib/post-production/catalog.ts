@@ -84,22 +84,41 @@ export type PostCatalog = {
   shared: SharedRubric; selection: SelectionRules; platforms: Record<PostPlatform, PlatformPolicy>; sources: CatalogSource[];
 };
 
-/** Filesystem parsing stays on the server; selection and validation use type-only catalog imports. */
-export function loadCatalog(rootDirectory = path.join(process.cwd(), "frameworks")): PostCatalog {
-  const schemaText = readFileSync(path.join(rootDirectory, "schema.json"), "utf8");
+let lastValidated: PostCatalog | undefined;
+
+/** Read current bytes on each check. Only reuse validation for identical content. */
+export function loadCatalog(rootDirectory?: string): PostCatalog {
+  const read = rootDirectory === undefined
+    ? (file: string) => readFileSync(path.join(process.cwd(), "frameworks", file), "utf8")
+    : (file: string) => readFileSync(path.join(rootDirectory, file), "utf8");
+  const options = { recursive: true, encoding: "utf8" } as const;
+  const entries = rootDirectory === undefined
+    ? readdirSync(path.join(process.cwd(), "frameworks"), options)
+    : readdirSync(rootDirectory, options);
+  const files = entries.filter(file => file.endsWith(".yaml")).map(file => file.split(path.sep).join("/")).sort();
+  const schemaText = read("schema.json");
+  const hash = createHash("sha256").update("schema.json\0").update(schemaText);
+  const sources = new Map<string, string>();
+  for (const file of files) {
+    const source = read(file);
+    sources.set(file, source);
+    hash.update(file).update("\0").update(source).update("\0");
+  }
+  const version = hash.digest("hex");
+  if (lastValidated?.version !== version) lastValidated = validateCatalog(version, schemaText, sources);
+  // Each caller owns its copy, including nested rules and examples.
+  return structuredClone(lastValidated);
+}
+
+function validateCatalog(version: string, schemaText: string, yaml: ReadonlyMap<string, string>): PostCatalog {
   const schema = JSON.parse(schemaText);
   const ajv = new Ajv2020({ allErrors: true, strict: false });
   ajv.validateSchema(schema);
-  const hash = createHash("sha256").update("schema.json\0").update(schemaText);
   const documents = new Map<string, unknown>();
-  const files = (directory: string): string[] => readdirSync(path.join(rootDirectory, directory), { withFileTypes: true })
-    .flatMap(entry => entry.isDirectory() ? files(path.join(directory, entry.name)) : entry.name.endsWith(".yaml") ? [path.join(directory, entry.name)] : []);
-  for (const file of files("").sort()) {
-    const source = readFileSync(path.join(rootDirectory, file), "utf8");
+  for (const [file, source] of yaml) {
     const document = parseDocument(source, { uniqueKeys: true });
     if (document.errors.length) throw new Error(`Invalid catalog ${file}: ${document.errors.map(error => error.message).join("; ")}`);
     documents.set(file, document.toJS());
-    hash.update(file).update("\0").update(source).update("\0");
   }
   const definitions: Record<string, string> = {
     "hooks/hook-patterns.yaml": "hooks_file", "rubrics/shared.yaml": "shared_rubric_file",
@@ -182,7 +201,7 @@ export function loadCatalog(rootDirectory = path.join(process.cwd(), "frameworks
   for (const comparison of selection.comparisons) if (!FRAMEWORK_IDS.includes(comparison.prefer) || !FRAMEWORK_IDS.includes(comparison.over)) throw new Error("Unknown framework comparison");
   for (const rule of [...shared.lint.ai_tells, ...shared.lint.other]) new RegExp(rule.pattern, "im");
   for (const platform of ["x", "linkedin"] as const) if (platforms[platform].platform !== platform) throw new Error(`Catalog platform mismatch: ${platform}`);
-  return { version: hash.digest("hex"), frameworks, hooks, signals: selection.signals, shared, selection, platforms, sources };
+  return { version, frameworks, hooks, signals: selection.signals, shared, selection, platforms, sources };
 }
 
 function assertRegistered(actual: readonly string[], expected: readonly string[], kind: string): void {

@@ -8,9 +8,6 @@ export type ModelEntry = {
   label: string;
   short: string;
   blurb: string;
-  inPerM: number;
-  cachedPerM: number;
-  outPerM: number;
 };
 
 /** Luna is the active reader model. Flash remains addressable only for saved historical receipts. */
@@ -18,16 +15,12 @@ export const MODELS = {
   luna: {
     id: "gpt-6-luna", label: "OpenAI Luna", short: "Luna",
     blurb: "Answers with citations to the saved text.",
-    inPerM: 0.10, cachedPerM: 0.01, outPerM: 0.50,
   },
   flash: {
     id: "deepseek-ai/DeepSeek-V4.1-Flash",
     label: "DeepSeek V4.1 Flash",
     short: "Quick",
     blurb: "Historical saved answer model.",
-    inPerM: 0.3,
-    cachedPerM: 0.006,
-    outPerM: 1.2,
   },
 } as const satisfies Record<string, ModelEntry>;
 
@@ -47,13 +40,6 @@ export type Usage = {
   completionTokens: number;
   costUsd: number;
 };
-
-/** Dollars for a run. Cached prompt tokens bill at the cached rate. */
-export function costFor(key: ModelKey, prompt: number, cached: number, completion: number): number {
-  const m: ModelEntry = MODELS[key];
-  const fresh = Math.max(0, prompt - cached);
-  return (fresh * m.inPerM + cached * m.cachedPerM + completion * m.outPerM) / 1_000_000;
-}
 
 /** A web result an answer can cite as [n]. */
 export type Source = { n: number; title: string; url: string; site: string; date?: string };

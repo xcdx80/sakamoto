@@ -1,6 +1,6 @@
 "use client";
 
-import { accountEpoch, accountScope, scopedKey } from "./account-scope";
+import { accountEpoch, accountScope } from "./account-scope";
 
 import { sourceAddress } from "./source-revision";
 import type { Action } from "./actions";
@@ -18,7 +18,6 @@ const controllers = new Map<string, AbortController>();
 
 export function stopGloss(id: string) {
   controllers.get(id)?.abort();
-  controllers.delete(id);
 }
 
 function lastAssistant(g: Gloss, fn: (t: Turn) => Turn): Gloss {
@@ -52,8 +51,13 @@ async function stream(ix: DocIndex, glossId: string, modelKey: ModelKey) {
   const at = g.at ? ix.numbers.get(g.at) : undefined;
 
   const ctrl = new AbortController();
+  stopGloss(glossId);
   controllers.set(glossId, ctrl);
-  const update = (fn: (t: Turn) => Turn) => accountEpoch() === epoch && useStore.getState().updateGloss(articleId, glossId, (x) => lastAssistant(x, fn));
+  const update = (fn: (t: Turn) => Turn) => {
+    if (controllers.get(glossId) === ctrl && accountEpoch() === epoch)
+      useStore.getState().updateGloss(articleId, glossId, (x) => lastAssistant(x, fn));
+  };
+  let raf = 0;
 
   try {
     const res = await fetch("/api/ask", {
@@ -69,7 +73,7 @@ async function stream(ix: DocIndex, glossId: string, modelKey: ModelKey) {
         search: st.settings.search,
       }),
     });
-    noteFree(res);
+    ctrl.signal.throwIfAborted();
     window.dispatchEvent(new Event("sakamoto:budget"));
     if (!res.ok || !res.body) {
       const { error, needKey, needSignIn } = await failure(res);
@@ -81,7 +85,6 @@ async function stream(ix: DocIndex, glossId: string, modelKey: ModelKey) {
     let buf = "";
     let pending = "";
     let completed = false;
-    let raf = 0;
     const flush = () => {
       raf = 0;
       if (!pending) return;
@@ -91,6 +94,7 @@ async function stream(ix: DocIndex, glossId: string, modelKey: ModelKey) {
     };
     while (true) {
       const { done, value } = await reader.read();
+      ctrl.signal.throwIfAborted();
       if (done) break;
       buf += dec.decode(value, { stream: true });
       const frames = buf.split("\n\n");
@@ -129,15 +133,16 @@ async function stream(ix: DocIndex, glossId: string, modelKey: ModelKey) {
     if (ctrl.signal.aborted) update((t) => ({ ...t, streaming: false, error: "Stopped. Potentially billed usage remains reserved." }));
     else update((t) => ({ ...t, streaming: false, error: `Connection lost: ${String(err)}` }));
   } finally {
+    if (raf) cancelAnimationFrame(raf);
     window.dispatchEvent(new Event("sakamoto:budget"));
-    controllers.delete(glossId);
     update((t) => ({ ...t, streaming: false, searching: false }));
+    if (controllers.get(glossId) === ctrl) controllers.delete(glossId);
   }
 }
 
 export function startGloss(
   ix: DocIndex,
-  opts: { anchor?: Anchor; at?: string; action: Action; question?: string; modelKey?: ModelKey }
+  opts: { anchor?: Anchor; at?: string; action: Action; question?: string }
 ): string {
   const st = useStore.getState();
   const modelKey: ModelKey = "luna";
@@ -159,7 +164,7 @@ export function startGloss(
   return g.id;
 }
 
-export function followUp(ix: DocIndex, glossId: string, question: string, modelKey?: ModelKey) {
+export function followUp(ix: DocIndex, glossId: string, question: string) {
   const st = useStore.getState();
   const mk: ModelKey = "luna";
   st.updateGloss(ix.article.id, glossId, (g) => ({
@@ -174,7 +179,7 @@ export function followUp(ix: DocIndex, glossId: string, question: string, modelK
 }
 
 /** Intentionally starts a newly funded Luna attempt for the latest answer. */
-export function retry(ix: DocIndex, glossId: string, modelKey?: ModelKey) {
+export function retry(ix: DocIndex, glossId: string) {
   const st = useStore.getState();
   const mk: ModelKey = "luna";
   st.updateGloss(ix.article.id, glossId, (g) =>
@@ -195,7 +200,6 @@ export async function fetchBrief(ix: DocIndex) {
       headers: readerHeaders(),
       body: JSON.stringify({ model: modelKey, doc: docPayload(ix) }),
     });
-    noteFree(res);
     window.dispatchEvent(new Event("sakamoto:budget"));
     const j = (await res.json()) as { brief?: BriefData; usage?: Usage; error?: string; code?: string };
     if (j.brief)
@@ -205,12 +209,6 @@ export async function fetchBrief(ix: DocIndex) {
   } catch (e) {
     accountEpoch() === epoch && useStore.getState().setBrief(id, { status: "error", ...sourceAddress(ix.article), error: `Connection lost: ${String(e)}` });
   }
-}
-
-/** Tell the key menu how many free answers are left today, when the server says. */
-function noteFree(res: Response) {
-  const left = res.headers.get("X-Free-Left");
-  if (left !== null) window.dispatchEvent(new CustomEvent("gloss:free", { detail: Number(left) }));
 }
 
 /** Keep sign-in recovery separate from historical provider-key errors. */
@@ -226,50 +224,4 @@ async function failure(res: Response): Promise<{ error: string; needKey: boolean
 /** Open Processing budget; retain the existing event for saved clients. */
 export function openKeyMenu() {
   window.dispatchEvent(new Event("gloss:key"));
-}
-
-/**
- * A one-off streamed answer outside the reader (the landing page's try-it).
- * Calls back with the growing text; resolves when the stream ends.
- */
-export async function streamAsk(
-  body: Record<string, unknown>,
-  on: { text: (full: string) => void; error?: (msg: string) => void },
-  signal?: AbortSignal
-) {
-  let full = "";
-  try {
-    const res = await fetch("/api/ask", {
-      method: "POST",
-      headers: readerHeaders(),
-      signal,
-      body: JSON.stringify({ ...body, model: "luna" }),
-    });
-    noteFree(res);
-    window.dispatchEvent(new Event("sakamoto:budget"));
-    if (!res.ok || !res.body) {
-      on.error?.((await failure(res)).error);
-      return;
-    }
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      const frames = buf.split("\n\n");
-      buf = frames.pop() ?? "";
-      for (const f of frames) {
-        if (!f.startsWith("data:")) continue;
-        const e = JSON.parse(f.slice(5).trim()) as StreamEvent;
-        if (e.type === "content") {
-          full += e.text;
-          on.text(full);
-        } else if (e.type === "error") on.error?.(e.text);
-      }
-    }
-  } catch (e) {
-    if (!signal?.aborted) on.error?.(`Connection lost: ${String(e)}`);
-  }
 }

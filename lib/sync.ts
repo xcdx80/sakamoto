@@ -12,8 +12,7 @@
  * - Texts travel separately: pushed once with the shelf entry, fetched on
  *   another device only when it is opened there.
  *
- * The baseline lives in localStorage per user, so a second account on the
- * same browser starts fresh and receives what is on this device.
+ * Each account stores its own baseline alongside the local library snapshot.
  *
  * While a page watches the shelf (the library), it also pulls every few
  * seconds, so what an agent saves arrives while you look.
@@ -49,7 +48,8 @@ type OutRow = {
 /** Pushes are split to stay well under the 4.5MB request cap. */
 const BATCH_BYTES = 1_500_000;
 const MAX_BODY = 4_300_000;
-/** Pulls overlap a little, so a write that landed while the last pull ran is not missed. Applying a row twice is harmless. */
+const utf8 = new TextEncoder();
+const uploadBytes = (row: OutRow) => utf8.encode(JSON.stringify(row)).byteLength;
 
 /** JSON with sorted keys, so the same object always compares equal, whatever order Postgres hands keys back in. */
 function stable(v: unknown): string {
@@ -139,6 +139,8 @@ export function startSync(userId: string) {
   async function push() {
     const { entities, busy } = snapshot();
     const rows: { c: Collection; row: OutRow; key: string | null; size: number }[] = [];
+    let oversizedText = false;
+    let conflicted = false;
     for (const c of COLLECTIONS) {
       const seen = base.seen[c];
       for (const [id, e] of entities[c]) {
@@ -160,25 +162,25 @@ export function startSync(userId: string) {
         // A text goes up with its first shelf entry, and again when it is replaced (its rev changes).
         // Samples ship with the app.
         if (c === "articles" && (e.data as { origin?: string }).origin !== "sample" && (!previous || (e.data as { rev?: number }).rev !== before.rev)) {
-          const doc = await loadDoc(id);
+          const doc = await loadDoc(id, userId);
+          if (!current()) return;
           if (doc) row.doc = doc;
         }
-        rows.push({ c, row, key: e.key, size: JSON.stringify(row).length });
+        const size = uploadBytes(row);
+        if (size > MAX_BODY && row.doc) {
+          // A metadata-only receipt would suppress retries for the missing text.
+          oversizedText = true;
+          continue;
+        }
+        rows.push({ c, row, key: e.key, size });
       }
       for (const [id, [, articleId]] of Object.entries(seen)) {
         if (entities[c].has(id) || busy.has(`${c}:${id}`)) continue;
-        rows.push({ c, row: { id, articleId, data: {}, deleted: true, revision: seen[id]?.[2] ?? 0 }, key: null, size: id.length + articleId.length + 64 });
+        const row = { id, articleId, data: {}, deleted: true, revision: seen[id]?.[2] ?? 0 };
+        rows.push({ c, row, key: null, size: uploadBytes(row) });
       }
     }
-    if (!rows.length) return;
-
-    // Too big for one request even alone: send the shelf entry without the text.
-    for (const r of rows) {
-      if (r.size > MAX_BODY && r.row.doc) {
-        delete r.row.doc;
-        r.size = JSON.stringify(r.row).length;
-      }
-    }
+    if (!rows.length && !oversizedText) return;
 
     let batch: typeof rows = [];
     let bytes = 0;
@@ -204,10 +206,7 @@ export function startSync(userId: string) {
         if (r.key === null) delete base.seen[r.c][r.row.id];
         else base.seen[r.c][r.row.id] = [r.key, r.row.articleId, receipt.revision, receipt.sourceRevision];
       }
-      if (!result.conflicts.length) useStore.getState().setUI({ syncError: null });
-      if (result.conflicts.length) {
-        useStore.getState().setUI({ syncError: "Some changes conflicted. Your local edits are retained; syncing merges manual fields and keeps the newest source." });
-      }
+      if (result.conflicts.length) conflicted = true;
       await save();
       batch = [];
       bytes = 0;
@@ -218,6 +217,11 @@ export function startSync(userId: string) {
       bytes += r.size;
     }
     await flush();
+    if (!current()) return;
+    const errors: string[] = [];
+    if (oversizedText) errors.push("A text is too large to sync. It remains on this device.");
+    if (conflicted) errors.push("Some changes conflicted. Your local edits are retained; syncing merges manual fields and keeps the newest source.");
+    useStore.getState().setUI({syncError: errors.join(" ") || null});
   }
 
   async function pull() {
@@ -233,25 +237,41 @@ export function startSync(userId: string) {
     }
     if(!current())return;
     if(checkpointed && base.complete && cursor===base.since && COLLECTIONS.every(c=>!latest[c].size)){useStore.getState().setUI({syncReady:true});return;}
-    const changes=Object.fromEntries(COLLECTIONS.map(c=>[c,[...latest[c].values()]])) as RemoteChanges;
-      let local = snapshot();
-      // Rebase pending field edits onto the latest server metadata. Source text is never replayed over a newer revision.
-      const latestArticles = [...new Map((changes.articles ?? []).map((row) => [row.id, row])).values()];
+    if (latest.articles.size) {
+      // Store writes replace the shelf. Reuse its index between writes, but
+      // check again after asynchronous reads to preserve concurrent edits.
+      let indexed = useStore.getState().library;
+      let byId = new Map(indexed.map(item => [item.id, item]));
+      const currentItems = () => {
+        const library = useStore.getState().library;
+        if (indexed !== library) {
+          indexed = library;
+          byId = new Map(library.map(item => [item.id, item]));
+        }
+        return byId;
+      };
+      const initialItems = currentItems();
       let cached: Set<string> | null;
       try { cached = await cachedDocIds(userId); } catch { cached = null; }
       if (!current()) return;
       const invalidated = new Map<string, Article | null>();
-      const sourceStates = () => new Map(useStore.getState().library.map(item => [item.id, stable([item.rev, item.pendingSource, item.sourceRevision])]));
-      const beforeInspection = sourceStates();
-      const inspected = new Map(latestArticles.map(row => [row.id, beforeInspection.get(row.id)]));
+      const beforeInspection = currentItems();
       const unchanged = () => {
         if (!current()) return false;
-        const latestStates = sourceStates();
-        return [...inspected].every(([id, state]) => latestStates.get(id) === state);
+        const items = currentItems();
+        if (items === beforeInspection) return true;
+        for (const id of latest.articles.keys()) {
+          const before = beforeInspection.get(id);
+          const now = items.get(id);
+          if (before === now) continue;
+          if (!before || !now || before.rev !== now.rev ||
+              before.pendingSource !== now.pendingSource || before.sourceRevision !== now.sourceRevision) return false;
+        }
+        return true;
       };
-      for (const row of latestArticles) {
+      for (const row of latest.articles.values()) {
         const prior = base.seen.articles[row.id],
-          pending = local.entities.articles.get(row.id);
+          pending = initialItems.get(row.id);
         if (prior?.[3] !== row.sourceRevision) {
           const cachedSource = cached === null || cached.has(row.id) ? await loadDoc(row.id, userId) : null;
           if (!current()) return;
@@ -273,8 +293,8 @@ export function startSync(userId: string) {
               unknownCollision = !remote || stable(withoutRevision(cached)) !== stable(withoutRevision(remote));
             }
           }
-          const latestItem=useStore.getState().library.find(item=>item.id===row.id);
-          const editedDuringRead=latestItem?.rev!==(pending?.data as {rev?:number}|undefined)?.rev;
+          const latestItem = currentItems().get(row.id);
+          const editedDuringRead = latestItem?.rev !== pending?.rev;
           if (latestItem && (unknownCollision || editedDuringRead || (prior && latestItem.rev !== JSON.parse(prior[0]).rev))) {
             const title = await preserveOfflineSource(row.id, userId);
             if (!current()) return;
@@ -287,44 +307,47 @@ export function startSync(userId: string) {
       if (!(await forgetDocs(invalidated, userId, unchanged)) || !unchanged())
         throw new Error("A local source changed during sync. Retry with the retained local edit.");
       if (!current()) return;
-      local = snapshot();
-      const rebased: RemoteChanges = {};
-      for (const c of COLLECTIONS) {
-        const list = [...new Map((changes[c] ?? []).map((r) => [r.id, r])).values()];
-        (rebased[c] as unknown) = list.map((r) => {
-          const prior = base.seen[c][r.id],
-            pending = local.entities[c].get(r.id);
+    }
 
-          if (r.deleted) {
-            delete base.seen[c][r.id];
-            void forgetCover(r.id);
-            return r;
-          }
-          base.seen[c][r.id] = [stable(r.data), r.articleId, r.revision, r.sourceRevision];
-          if (prior && !pending && !local.busy.has(`${c}:${r.id}`)) return { ...r, deleted: true, data: null };
-          if (!prior || !pending || pending.key === prior[0] || !r.data) return r;
-          if (c !== "articles") return { ...r, data: pending.data };
-          const was = JSON.parse(prior[0]),
-            want = pending.data as Record<string, unknown>;
-          const manual = READER_METADATA_FIELDS;
-          const patch = Object.fromEntries(manual.filter((k) => stable(want[k]) !== stable(was[k])).map((k) => [k, want[k]]));
-          const localManual = Array.isArray(want.manualFields) ? want.manualFields : [];
-          const remoteFields=(r.data as {manualFields?:string[]}).manualFields;
-          const remoteManual = Array.isArray(remoteFields) ? remoteFields : [];
-          patch.manualFields = READER_METADATA_FIELDS.filter((field) => localManual.includes(field) || remoteManual.includes(field));
-          if (prior[3] === r.sourceRevision && want.rev !== was.rev) {
-            patch.rev = want.rev;
-            patch.words = want.words;
-          }
-          const data = { ...r.data, ...patch };
-          return { ...r, data: prior[3] === r.sourceRevision && want.rev !== was.rev ? derivedDocumentMetadata(data) : data };
-        });
-      }
-      useStore.getState().applyRemote(rebased);
-      base.since = cursor;
-      base.complete = true;
-      await save();
-      if(current())useStore.getState().setUI({syncReady:true});
+    // Rebase pending edits onto the latest metadata after all sources are safe.
+    const local = snapshot();
+    const rebased: RemoteChanges = {};
+    for (const c of COLLECTIONS) {
+      const list = [...latest[c].values()];
+      (rebased[c] as unknown) = list.map((r) => {
+        const prior = base.seen[c][r.id],
+          pending = local.entities[c].get(r.id);
+
+        if (r.deleted) {
+          delete base.seen[c][r.id];
+          void forgetCover(r.id);
+          return r;
+        }
+        base.seen[c][r.id] = [stable(r.data), r.articleId, r.revision, r.sourceRevision];
+        if (prior && !pending && !local.busy.has(`${c}:${r.id}`)) return { ...r, deleted: true, data: null };
+        if (!prior || !pending || pending.key === prior[0] || !r.data) return r;
+        if (c !== "articles") return { ...r, data: pending.data };
+        const was = JSON.parse(prior[0]),
+          want = pending.data as Record<string, unknown>;
+        const manual = READER_METADATA_FIELDS;
+        const patch = Object.fromEntries(manual.filter((k) => stable(want[k]) !== stable(was[k])).map((k) => [k, want[k]]));
+        const localManual = Array.isArray(want.manualFields) ? want.manualFields : [];
+        const remoteFields=(r.data as {manualFields?:string[]}).manualFields;
+        const remoteManual = Array.isArray(remoteFields) ? remoteFields : [];
+        patch.manualFields = READER_METADATA_FIELDS.filter((field) => localManual.includes(field) || remoteManual.includes(field));
+        if (prior[3] === r.sourceRevision && want.rev !== was.rev) {
+          patch.rev = want.rev;
+          patch.words = want.words;
+        }
+        const data = { ...r.data, ...patch };
+        return { ...r, data: prior[3] === r.sourceRevision && want.rev !== was.rev ? derivedDocumentMetadata(data) : data };
+      });
+    }
+    useStore.getState().applyRemote(rebased);
+    base.since = cursor;
+    base.complete = true;
+    await save();
+    if(current())useStore.getState().setUI({syncReady:true});
   }
 
   const sync = () =>

@@ -8,13 +8,23 @@ import type { LibraryRelation, RelatedSource, RelationPage } from "./library-rel
 export type ItemConnections = { parents: RelatedSource[]; children: RelatedSource[] };
 function connectionIndex(relations: LibraryRelation[]) {
   const index = Object.create(null) as Record<string, ItemConnections>;
+  const groups: { post: RelatedSource; linked: RelatedSource[] }[] = [];
+  const linkedIds = new Map<string, Set<string>>();
   for (const { post, linked } of relations) {
     const parent = index[post.id] ??= { parents: [], children: [] };
     const child = index[linked.id] ??= { parents: [], children: [] };
-    if (!parent.children.some(item => item.id === linked.id)) parent.children.push(linked);
-    if (!child.parents.some(item => item.id === post.id)) child.parents.push(post);
+    let seen = linkedIds.get(post.id);
+    if (!seen) {
+      seen = new Set();
+      linkedIds.set(post.id, seen);
+      groups.push({ post, linked: parent.children });
+    }
+    if (seen.has(linked.id)) continue;
+    seen.add(linked.id);
+    parent.children.push(linked);
+    child.parents.push(post);
   }
-  return index;
+  return { index, groups };
 }
 
 /** Paginated, owner-bound reads shared by library and reader; no source text is fetched. */
@@ -54,7 +64,6 @@ export function useLibraryRelations(itemId?: string) {
     return () => controller.abort();
   }, [owner, itemId, library, attempt]);
   const relations = state.owner === owner && state.itemId === itemId ? state.relations : [];
-  const index = useMemo(() => connectionIndex(relations), [relations]);
-  const groups = useMemo(() => Object.entries(index).filter(([, value]) => value.children.length).map(([id, value]) => ({ post: relations.find(r => r.post.id === id)!.post, linked: value.children })), [index, relations]);
+  const { index, groups } = useMemo(() => connectionIndex(relations), [relations]);
   return { index, groups, loading: state.owner === owner && state.itemId === itemId && state.loading, error: state.owner === owner && state.itemId === itemId ? state.error : "", refresh: () => setAttempt(n => n + 1) };
 }

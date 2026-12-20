@@ -4,7 +4,7 @@ import { accountEpoch } from './account-scope';
 import { useStore } from './store';
 import { retrySync } from './sync';
 import { extractBirdclaw, type BirdclawArchive } from './birdclaw-import';
-import { receivedProcessing, type ProcessingStatus } from './processing-client';
+import { receivedProcessing } from './processing-client';
 export type XRun={id:string;state:'active'|'limited'|'paused'|'exhausted'|'blocked';mode:'initial'|'routine';pageSize:90|10;completionReason:'source_exhausted'|'checkpoint'|null;requests:number;requestLimit:number;pages:number;received:number;counts:Record<string,number>;retryAt:string|null;error:string|null};
 export type XThreadRun={id:string;state:'active'|'limited'|'blocked'|'partial'|'exhausted';total:number;processed:number;skipped:number;fetched:number;requests:number;requestLimit:number;partial:number;warnings:string[];observations:{tweetId:string;status:string;missingParents?:string[]}[];error:string|null;retryAt:string|null;updatedAt:string};
 export type Connection={configured:boolean;connected:boolean;handle:string|null;callbackUrl:string};
@@ -60,24 +60,26 @@ export async function runXSync(action:'start'|'resume'|'restart',maxPages:number
   const previous=JSON.stringify(run);({run}=await api<{run:XRun}>('/api/x-bookmarks/sync',{action:'step'}));onProgress(run);retrySync();
   if(JSON.stringify(run)===previous)break; // Another tab holds the lease, or the retry time has not arrived.
  }
- if(run.state==='exhausted'&&!signal.aborted){
-  let remaining=maxPages-run.requests;
-  if(remaining<=0){
-   const {threadRun}=await api<{threadRun:XThreadRun|null}>('/api/x-bookmarks/sync?kind=threads');
-   if(threadRun&&['active','blocked','limited'].includes(threadRun.state))onThreads(threadRun);
-   else await runXThreads('start',0,onThreads,signal);
-  }
-  if(remaining>0){
-   const {threadRun:previous}=await api<{threadRun:XThreadRun|null}>('/api/x-bookmarks/sync?kind=threads');
-   const resumed=previous&&['active','blocked','limited'].includes(previous.state),before=resumed?previous.requests:0;
-   const threads=await runXThreads(resumed?'resume':'start',before+remaining,onThreads,signal);
-   remaining-=threads.requests-before;
-   // A retained pass has frozen anchors. Check newly imported bookmarks once
-   // afterward without immediately replaying its partial observations.
-   if(resumed&&['exhausted','partial'].includes(threads.state)&&remaining>0&&!signal.aborted)
-    await runXThreads('start',remaining,onThreads,signal,threads.id);
-  }
+ if (run.state !== 'exhausted' || signal.aborted) return;
+ const remaining = Math.max(0, maxPages - run.requests);
+ const {threadRun} = await api<{threadRun:XThreadRun|null}>('/api/x-bookmarks/sync?kind=threads');
+ if (signal.aborted) return;
+ const retained = resumableThreadRun(threadRun);
+ if (retained && !remaining) {
+  onThreads(retained);
+  return;
  }
+ const before = retained?.requests ?? 0;
+ const threads = await runXThreads(retained ? 'resume' : 'start', before + remaining, onThreads, signal);
+ // A retained pass has frozen anchors. Check newly imported bookmarks once
+ // afterward without immediately replaying its partial observations.
+ const spare = remaining - (threads.requests - before);
+ if (retained && !signal.aborted && spare > 0 && (threads.state === 'exhausted' || threads.state === 'partial'))
+  await runXThreads('start', spare, onThreads, signal, threads.id);
+}
+
+function resumableThreadRun(run: XThreadRun | null) {
+ return run && (run.state === 'active' || run.state === 'blocked' || run.state === 'limited') ? run : null;
 }
 
 export async function runXThreads(action:'start'|'resume',maxRequests:number,onProgress:(run:XThreadRun)=>void,signal:AbortSignal,afterRunId?:string){
@@ -93,16 +95,7 @@ export async function runXThreads(action:'start'|'resume',maxRequests:number,onP
 /** Explicit repair/resume grants a bounded additional read allowance. */
 export async function continueXThreads(additionalRequests:number,onProgress:(run:XThreadRun)=>void,signal:AbortSignal){
  const {threadRun}=await api<{threadRun:XThreadRun|null}>('/api/x-bookmarks/sync?kind=threads');
- const resume=threadRun&&['active','blocked','limited'].includes(threadRun.state);
- return runXThreads(resume?'resume':'start',(resume?threadRun.requests:0)+additionalRequests,onProgress,signal);
-}
-/** Await every bounded processing call. Closing the page stops dispatch after the current acknowledged call. */
-export async function processImported(onProgress:(status:ProcessingStatus)=>void,signal:AbortSignal){
- const scope=useStore.getState().scope,epoch=accountEpoch();
- let status=await receivedProcessing();onProgress(status);
- for(let step=0;step<10000&&status.summary?.ready&&!signal.aborted;step++){
-  if(scope!==useStore.getState().scope||epoch!==accountEpoch())throw new Error('Account changed; processing stopped.');
-  status=await receivedProcessing({});onProgress(status);if(!status.processed)break;
- }
- return status;
+ if (signal.aborted) return;
+ const retained = resumableThreadRun(threadRun);
+ return runXThreads(retained ? 'resume' : 'start', (retained?.requests ?? 0) + additionalRequests, onProgress, signal);
 }

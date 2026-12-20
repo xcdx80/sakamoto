@@ -1,4 +1,4 @@
-import type { AuthorSignalAssessment, BrandProfile, DraftContent, GenerationParameters, Production, ProductionBrief, ProductionDetail, ProductionEvidence, WeeklyIdea, WriteWorkspace } from "./types";
+import type { AuthorSignalAssessment, BrandProfile, DraftContent, GenerationParameters, ProductionBrief, ProductionDetail, ProductionEvidence, WeeklyIdea, WriteWorkspace } from "./types";
 import { deliveryForPlatform } from "./delivery";
 import { isAuthorIdea } from "./intent";
 

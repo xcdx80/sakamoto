@@ -156,3 +156,107 @@ test('one long thread counts as one saved item for samples and starter guidance'
  const six=projectLibrary({...base,library:[...posts,context,...articles]});
  assert.equal(libraryStats(six.books).ownCount,6);assert.equal(six.books.some(book=>book.sample),false);
 });
+
+test('sync batches multilingual texts by uploaded bytes and sends both complete documents', async () => {
+  const {useStore, saveDoc} = await import('../lib/store');
+  const {startSync} = await import('../lib/sync');
+  const owner = 'unicode-sync-' + crypto.randomUUID();
+  useStore.getState().activateAccount(owner);
+  const text = '日'.repeat(740_000);
+  for (const id of ['first', 'second']) {
+    const doc = {id, title: id, origin: 'paste' as const, blocks: [{id: 'body', type: 'p' as const, runs: [{text}]}]};
+    await saveDoc(doc, owner);
+    useStore.getState().addToLibrary(doc, 1);
+  }
+  const uploads: string[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    if (init?.method !== 'POST') return Response.json({cursor: 'snapshot', hasMore: false, changes: {}});
+    const body = String(init.body);
+    if (Buffer.byteLength(body) > 4_400_000) return new Response(null, {status: 413});
+    const {articles} = JSON.parse(body).changes;
+    const accepted = articles.map(({id, doc}: {id: string; doc: import('../lib/article').Article}) => {
+      if (doc?.blocks[0].runs?.[0].text === text) uploads.push(id);
+      return {collection: 'articles', id, revision: 1, sourceRevision: 1};
+    });
+    return Response.json({accepted, conflicts: []});
+  };
+  const sync = startSync(owner);
+  try {
+    await until(() => uploads.length === 2 || Boolean(useStore.getState().syncError));
+    assert.deepEqual(uploads.sort(), ['first', 'second']);
+  } finally {
+    sync.stop();
+    globalThis.fetch = original;
+  }
+});
+
+test('remote shelf updates keep the last row per item and preserve untouched order', async () => {
+  const {useStore} = await import('../lib/store');
+  const owner = 'merge-order-' + crypto.randomUUID();
+  useStore.getState().activateAccount(owner);
+  const row = (id: string, title = id) => ({
+    id, articleId: id, revision: 1, deleted: false,
+    data: {id, title, origin: 'paste' as const, words: 1, addedAt: 1},
+  });
+  const apply = useStore.getState().applyRemote;
+  apply({articles: [row('one'), row('two'), row('three'), row('four')]});
+  apply({articles: [
+    row('two', 'intermediate'), row('five'),
+    {...row('three'), deleted: true, data: null},
+    row('two', 'latest'),
+  ]});
+  assert.deepEqual(useStore.getState().library.map(item => item.title), ['latest', 'five', 'four', 'one']);
+});
+
+for (const kind of ['new imports', 'edits']) {
+  test(`oversized ${kind} stay pending while independent library changes still sync`, async () => {
+    const {useStore, saveDoc, loadDoc} = await import('../lib/store');
+    const {startSync, retrySync} = await import('../lib/sync');
+    const owner = 'oversize-sync-' + crypto.randomUUID();
+    useStore.getState().activateAccount(owner);
+    const source = (id: string, text: string) => ({
+      id, title: id, origin: 'paste' as const, blocks: [{id: 'body', type: 'p' as const, runs: [{text}]}],
+    });
+    const oversized = '日'.repeat(1_500_000);
+    const large = source('large', kind === 'edits' ? 'Original' : oversized);
+    const small = source('small', 'Short text');
+    for (const doc of [large, small]) {
+      await saveDoc(doc, owner);
+      useStore.getState().addToLibrary(doc, 1);
+    }
+    if (kind === 'edits') assert.equal(await useStore.getState().updateText(source('large', oversized), 1), true);
+    const uploads: {id: string; text?: string}[] = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      if (init?.method !== 'POST') return Response.json({cursor: 'snapshot', hasMore: false, changes: {}});
+      const {articles} = JSON.parse(String(init.body)).changes;
+      const accepted = articles.map(({id, doc}: {id: string; doc?: import('../lib/article').Article}) => {
+        uploads.push({id, text: doc?.blocks[0].runs[0].text});
+        return {collection: 'articles', id, revision: 1, sourceRevision: 1};
+      });
+      return Response.json({accepted, conflicts: []});
+    };
+    const sync = startSync(owner);
+    try {
+      await until(() => uploads.length > 0);
+      assert.deepEqual(uploads, [{id: 'small', text: 'Short text'}]);
+      await until(() => Boolean(useStore.getState().syncError));
+      assert.match(useStore.getState().syncError!, /too large/i);
+      const retained = await loadDoc('large', owner);
+      assert.equal(retained?.blocks[0].runs[0].text, oversized);
+      if (kind === 'edits') {
+        assert.ok(retained?.pendingSource);
+      } else {
+        // Keep the same shelf metadata to prove no body-less receipt suppressed retry.
+        await saveDoc(source('large', 'Shortened text'), owner);
+        retrySync();
+        await until(() => useStore.getState().syncError === null);
+        assert.deepEqual(uploads.slice(1), [{id: 'large', text: 'Shortened text'}]);
+      }
+    } finally {
+      sync.stop();
+      globalThis.fetch = original;
+    }
+  });
+}

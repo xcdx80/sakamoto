@@ -1,6 +1,6 @@
 "use client";
 
-import { accountEpoch, scopedKey } from "./account-scope";
+import { accountEpoch } from "./account-scope";
 
 import { textToArticle, wordCount, type Article } from "./article";
 import { savePdf, saveDoc, useStore, type LibraryItem } from "./store";

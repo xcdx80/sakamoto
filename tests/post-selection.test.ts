@@ -8,7 +8,11 @@ test("catalog loads the complete versioned, schema-validated registered framewor
   assert.equal(catalog.hooks.length, 18);
   assert.equal(catalog.signals.length, 20);
   assert.match(catalog.version, /^[a-f0-9]{64}$/);
-  assert.equal(loadCatalog().version, catalog.version);
+  const name = catalog.frameworks[0].name;
+  catalog.frameworks[0].name = "Caller edit";
+  const next = loadCatalog();
+  assert.equal(next.version, catalog.version);
+  assert.equal(next.frameworks[0].name, name);
 });
 
 import { evaluateFrameworks, recommendFrameworks } from "../lib/post-production/selection";
