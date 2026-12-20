@@ -15,5 +15,3 @@ export const spring = {
   /** A stamp landing. */
   thud: { type: "spring", stiffness: 900, damping: 24, mass: 1.1 },
 } as const;
-
-export const stagger = { tight: 0.04, base: 0.07, slow: 0.12 } as const;

@@ -2,7 +2,7 @@
 
 import { motion, type Variants } from "motion/react";
 import type { ReactNode } from "react";
-import { ease, spring, stagger as staggers } from "./tokens";
+import { ease, spring } from "./tokens";
 
 const rise: Variants = {
   hidden: { opacity: 0, y: 18 },
@@ -18,28 +18,6 @@ const trigger = (inView: boolean) =>
 export function Reveal({ children, className, delay = 0, inView = true }: Common) {
   return (
     <motion.div className={className} variants={rise} initial="hidden" {...trigger(inView)} transition={{ delay }}>
-      {children}
-    </motion.div>
-  );
-}
-
-/** A group whose `StaggerItem` children arrive one after another. */
-export function Stagger({ children, className, delay = 0, gap = staggers.base, inView = true }: Common & { gap?: number }) {
-  return (
-    <motion.div
-      className={className}
-      initial="hidden"
-      {...trigger(inView)}
-      variants={{ hidden: {}, shown: { transition: { staggerChildren: gap, delayChildren: delay } } }}
-    >
-      {children}
-    </motion.div>
-  );
-}
-
-export function StaggerItem({ children, className }: { children: ReactNode; className?: string }) {
-  return (
-    <motion.div className={className} variants={rise}>
       {children}
     </motion.div>
   );

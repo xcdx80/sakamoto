@@ -27,17 +27,20 @@ export function attachContext(post:ImportedPost,available:Map<string,ImportedPos
  return context.length?{...post,contextPosts:context}:post;
 }
 export function normalizeXPage(payload:WirePost,observedAt:string):ImportedPost[] {
- const primaryIds=new Set<string>((Array.isArray(payload.data)?payload.data:[]).map((p:WirePost)=>p.id));
- const contextIds=new Set<string>((Array.isArray(payload.data)?payload.data:[]).flatMap((p:WirePost)=>(p.referenced_posts??p.referenced_tweets??[]).filter((r:WirePost)=>r.type==='quoted'||r.type==='replied_to').map((r:WirePost)=>r.id)));
+ const count = payload.meta?.result_count;
+ const data: WirePost[] = payload.data === undefined && count === 0 ? [] : payload.data;
+ if (!Array.isArray(data) || (count !== undefined && count !== data.length))
+  throw new Error('X returned an incomplete bookmark page. The checkpoint is unchanged.');
+ const primaryIds = new Set(data.map(p => p.id));
+ const contextIds = new Set(data.flatMap(p => (p.referenced_posts ?? p.referenced_tweets ?? [])
+  .filter((r:WirePost) => r.type === 'quoted' || r.type === 'replied_to').map((r:WirePost) => r.id)));
  const errors=payload.errors??[];
  if(!Array.isArray(errors)||errors.some((e:WirePost)=>!contextIds.has(e.resource_id)||primaryIds.has(e.resource_id)))throw new Error('X returned errors for the bookmark page. Resume after resolving access; the checkpoint is unchanged.');
- if(payload.data===undefined&&payload.meta?.result_count!==0)throw new Error('X returned an invalid bookmark page.');
- if(payload.data!==undefined&&!Array.isArray(payload.data))throw new Error('X returned an invalid bookmark page.');
  const users=new Map<string,WirePost>((payload.includes?.users??[]).map((u:WirePost)=>[u.id,u]));
  const all=new Map<string,ImportedPost>();
- for(const raw of [...(payload.includes?.posts??payload.includes?.tweets??[]),...(payload.data??[])]){
+ for(const raw of [...(payload.includes?.posts??payload.includes?.tweets??[]),...data]){
   // An inaccessible context post must not discard readable bookmarks.
-  try{all.set(raw.id,normalizePost(raw,users.get(raw.author_id),observedAt,false));}catch{if((payload.data??[]).includes(raw))throw new Error('X did not return a readable bookmarked post and author. The checkpoint is unchanged.');}
+  try{all.set(raw.id,normalizePost(raw,users.get(raw.author_id),observedAt,false));}catch{if(data.includes(raw))throw new Error('X did not return a readable bookmarked post and author. The checkpoint is unchanged.');}
  }
- return (payload.data??[]).map((p:WirePost)=>attachContext(all.get(p.id)!,all));
+ return data.map(p=>attachContext(all.get(p.id)!,all));
 }

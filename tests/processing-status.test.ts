@@ -4,6 +4,7 @@ import {pool,setupPostgres} from './postgres';
 import {createToken,shelveForUser} from '../lib/db';
 import {makeToken} from '../lib/agent';
 import {GET,POST} from '../app/api/processing/route';
+import {enqueueProcessing, processLibrary, processingStatus, registerProcessingHandler} from '../lib/processing';
 
 before(setupPostgres);after(()=>pool.end());
 
@@ -48,4 +49,73 @@ test('processing reports completed queue departures separately from retryable at
   globalThis.fetch=async()=>Response.json({embedding:{values:[1,...Array(767).fill(0)]},usageMetadata:{promptTokenCount:10}});
   const completed=await(await POST(request())).json();assert.equal(completed.processed,1);assert.equal(completed.finished,1);
  }finally{globalThis.fetch=original;delete process.env.GOOGLE_API_KEY;}
+});
+
+test('the worker can wait for a deferred retry without waiting for manual configuration changes', async () => {
+  const owner = 'retry-schedule-reader';
+  await shelveForUser(owner, {id: 'source', title: 'Source'}, {id: 'source', blocks: []});
+  registerProcessingHandler('scheduled-fixture', async ({job}) => ({
+    state: 'blocked',
+    checkpoint: {processingBlock: {code: job.target}},
+  }));
+
+  await enqueueProcessing(owner, 'source', 1, 'scheduled-fixture', 'configuration');
+  const manual = await processLibrary(owner, {limit: 1});
+  assert.equal(manual.summary.next_ready_at, null);
+
+  await enqueueProcessing(owner, 'source', 1, 'scheduled-fixture', 'dispatch_deferred');
+  const deferred = await processLibrary(owner, {limit: 1});
+  const scheduled = deferred.jobs.find(job => job.target === 'dispatch_deferred')!;
+  assert.equal(scheduled.state, 'blocked');
+  assert.equal(deferred.summary.ready, 0);
+  assert.equal(new Date(deferred.summary.next_ready_at).toISOString(), scheduled.nextAttemptAt);
+});
+
+test('an expired link lease remains eligible for free work during a paid pause', async () => {
+  const owner = 'expired-link-reader';
+  await shelveForUser(owner, {id: 'source', title: 'Source'}, {id: 'source', blocks: []});
+  const id = await enqueueProcessing(owner, 'source', 1, 'link', 'https://example.org/post');
+  await pool.query(`update processing_jobs set state='running', lease_token='expired',
+    lease_expires_at=now()-interval '1 second' where user_id=$1 and id=$2`, [owner, id]);
+  await pool.query("insert into paid_budget(id,cap_micros,halted) values(true,0,true) on conflict(id) do update set halted=true");
+  try {
+    const {summary} = await processingStatus(owner);
+    assert.equal(summary.budget_paused, true);
+    assert.equal(summary.running, 0);
+    assert.equal(summary.ready, 1);
+    assert.equal(summary.free_ready, 1);
+  } finally {
+    await pool.query("update paid_budget set halted=false");
+  }
+});
+
+test('a worker failure preserves the checkpoint the handler already saved', async () => {
+  const owner = 'durable-checkpoint-reader';
+  await shelveForUser(owner, {id: 'source', title: 'Source'}, {id: 'source', blocks: []});
+  registerProcessingHandler('interrupted-fixture', async ({checkpoint}) => {
+    await checkpoint({completed: 7});
+    throw new Error('Fixture worker interrupted');
+  });
+  const id = await enqueueProcessing(owner, 'source', 1, 'interrupted-fixture');
+  const result = await processLibrary(owner, {limit: 1});
+  const job = result.jobs.find(job => job.id === id)!;
+  assert.equal(job.state, 'retryable');
+  assert.deepEqual(job.checkpoint, {completed: 7});
+});
+
+test('repeating a partial checkpoint cannot claim another free continuation', async () => {
+  const owner = 'stalled-checkpoint-reader';
+  await shelveForUser(owner, {id: 'source', title: 'Source'}, {id: 'source', blocks: []});
+  registerProcessingHandler('stalled-fixture', async ({job}) => ({
+    state: 'continue',
+    checkpoint: job.checkpoint.completed ? {completed: 7} : {completed: 7, page: 3},
+  }));
+  const id = await enqueueProcessing(owner, 'source', 1, 'stalled-fixture');
+  const first = await processLibrary(owner, {limit: 1});
+  assert.equal(first.jobs.find(job => job.id === id)?.state, 'pending');
+  const result = await processLibrary(owner, {limit: 1});
+  const job = result.jobs.find(job => job.id === id)!;
+  assert.equal(job.state, 'retryable');
+  assert.equal(job.attempts, 1);
+  assert.deepEqual(job.checkpoint, {completed: 7, page: 3});
 });

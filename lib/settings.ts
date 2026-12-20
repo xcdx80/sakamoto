@@ -78,7 +78,6 @@ export const PENS: { key: Settings["pen"]; label: string; light: string; dark: s
 
 export const LEADING: Record<Settings["leading"], number> = { tight: 1.5, normal: 1.64, loose: 1.82 };
 export const MEASURE: Record<Settings["width"], number> = { narrow: 28, normal: 32, wide: 37 };
-export const LENGTH_WORDS: Record<Settings["length"], number> = { short: 50, normal: 90, long: 180 };
 
 export const SETTINGS_KEY = "gloss:settings";
 

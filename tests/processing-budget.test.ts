@@ -83,18 +83,18 @@ test('configured allowance increases become durable before checking readiness wi
 });
 
 test('repeated pre-dispatch deferrals preserve retries and create no paid attempts',async()=>{
- const {configureDatabase}=await import('../lib/db');
+ const {budgetStatus}=await import('../lib/paid-work');
  await save('deferred-reader');await pool.query("update processing_jobs set state='cancelled' where user_id='deferred-reader' and kind='classification'");
  const originalNow=Date.now;let now=originalNow()+1000,calls=0;Date.now=()=>now;
  globalThis.fetch=async()=>{calls++;throw new Error('No paid dispatch expected');};
- configureDatabase({query:async(sql,params)=>{const rows=(await pool.query(sql,params)).rows;if(sql.includes('select p.*,e.embedding'))now+=10_000;return rows;}});
  try{
   for(let n=0;n<10;n++){
-   const result=await processLibrary('deferred-reader',{limit:1});const job=result.jobs.find(j=>j.kind==='indexing')!;
+   const result=await processLibrary('deferred-reader',{limit:1,deadline:now+8_000});const job=result.jobs.find(j=>j.kind==='indexing')!;
    assert.equal(job.state,'blocked');assert.equal(job.attempts,0);assert.equal(result.finished,0);now=Math.max(now,Date.parse(job.nextAttemptAt)+1);
   }
   assert.equal(calls,0);
- }finally{Date.now=originalNow;configureDatabase({query:async(sql,params)=>(await pool.query(sql,params)).rows});}
+  assert.deepEqual((await budgetStatus('deferred-reader')).attempts,[]);
+ }finally{Date.now=originalNow;}
 });
 
 test('expiry during checkpoint or reservation I/O refunds only known undispatched work',async()=>{

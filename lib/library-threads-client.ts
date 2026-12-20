@@ -10,8 +10,12 @@ export function useLibraryThreads(query:string){
  const libraryKey=useMemo(()=>library.map(item=>item.id).sort().join('\n'),[library]);
  const [attempt,setAttempt]=useState(0);
  const [state,setState]=useState<{owner:string|null;index?:LibraryThreadIndex;libraryKey?:string;error:string}>({owner:null,error:''});
- const [search,setSearch]=useState<{owner:string|null;query:string;ids?:string[];error:string}>({owner:null,query:'',error:''});
  const text=query.trim();
+ // The same query can run against a new revision, or run again after a retry.
+ const request = useMemo(() => owner && text && syncReady ? { owner, text } : null, [owner, text, library, syncReady, attempt]);
+ const [search, setSearch] = useState<{
+   request: NonNullable<typeof request>;
+ } & ({ status: 'matched'; ids: Set<string> } | { status: 'failed'; error: string })>();
  useEffect(()=>{
   if(!owner||!syncReady)return;
   const controller=new AbortController(),epoch=accountEpoch();
@@ -21,29 +25,48 @@ export function useLibraryThreads(query:string){
   }).catch(e=>{if(!controller.signal.aborted&&epoch===accountEpoch())setState(previous=>previous.owner===owner?{...previous,error:e.message}:{owner,libraryKey,error:e.message});});
   return()=>controller.abort();
  },[owner,library,libraryKey,syncReady,attempt]);
- useEffect(()=>{
-  if(!owner||!text||!syncReady)return;
-  const controller=new AbortController(),epoch=accountEpoch();
-  let timer:ReturnType<typeof setTimeout>;
-  const request=()=>{
-   void fetch('/api/library-threads',{method:'POST',headers:{'content-type':'application/json','X-Sakamoto-Owner':owner},body:JSON.stringify({query:text}),cache:'no-store',signal:controller.signal}).then(async response=>{
-    if(response.status===429){
-     if(!controller.signal.aborted&&epoch===accountEpoch()&&useStore.getState().scope===owner){
-      const seconds=Math.max(1,Math.min(60,Number(response.headers.get('Retry-After'))||1));
-      timer=setTimeout(request,seconds*1000);
+ useEffect(() => {
+   if (!request) return;
+   const { owner, text } = request;
+   const controller = new AbortController(), epoch = accountEpoch();
+   const isCurrent = () => !controller.signal.aborted && epoch === accountEpoch() && useStore.getState().scope === owner;
+   let timer: ReturnType<typeof setTimeout>;
+   const run = async () => {
+     try {
+       const response = await fetch('/api/library-threads', {
+         method: 'POST',
+         headers: { 'content-type': 'application/json', 'X-Sakamoto-Owner': owner },
+         body: JSON.stringify({ query: text }),
+         cache: 'no-store',
+         signal: controller.signal,
+       });
+       if (!isCurrent()) return;
+       if (response.status === 429) {
+         const seconds = Math.max(1, Math.min(60, Number(response.headers.get('Retry-After')) || 1));
+         timer = setTimeout(run, seconds * 1000);
+         return;
+       }
+       if (!response.ok) throw Error('Full post search is unavailable.');
+       const result = await response.json();
+       if (!Array.isArray(result?.matchedItemIds) || result.matchedItemIds.some((id: unknown) => typeof id !== 'string'))
+         throw Error('Invalid post search response.');
+       if (isCurrent()) setSearch({ request, status: 'matched', ids: new Set(result.matchedItemIds) });
+     } catch (error) {
+       if (isCurrent()) setSearch({ request, status: 'failed', error: error instanceof Error ? error.message : 'Full post search is unavailable.' });
      }
-     return;
-    }
-    if(!response.ok)throw Error('Full post search is unavailable.');const result=await response.json() as {matchedItemIds:string[]};
-    if(!controller.signal.aborted&&epoch===accountEpoch()&&useStore.getState().scope===owner)setSearch({owner,query:text,ids:result.matchedItemIds,error:''});
-   }).catch(e=>{if(!controller.signal.aborted&&epoch===accountEpoch())setSearch({owner,query:text,error:e.message});});
-  };
-  timer=setTimeout(request,250);
-  return()=>{clearTimeout(timer);controller.abort();};
- },[owner,text,library,syncReady,attempt]);
- const matches=useMemo(()=>search.ids?new Set(search.ids):undefined,[search.ids]);
- const current=Boolean(owner&&search.owner===owner&&search.query===text);
+   };
+   timer = setTimeout(run, 250);
+   return () => { clearTimeout(timer); controller.abort() };
+ }, [request]);
+ const current = search?.request === request ? search : undefined;
  const cached=owner?readLibraryCache<{libraryKey:string;index:LibraryThreadIndex}>(threadCacheKey(owner)):undefined;
  const index=owner&&state.owner===owner&&state.libraryKey===libraryKey?state.index:cached?.libraryKey===libraryKey?cached.index:undefined;
- return {index,loading:Boolean(owner&&!index),error:owner&&state.owner===owner?state.error:'',matchedItemIds:current?matches:undefined,searching:Boolean(owner&&text&&(!current||(!search.ids&&!search.error))),searchError:current?search.error:'',refresh:()=>setAttempt(n=>n+1)};
+ return {
+   index, loading: Boolean(owner && !index),
+   error: owner && state.owner === owner ? state.error : '',
+   matchedItemIds: current?.status === 'matched' ? current.ids : undefined,
+   searching: Boolean(owner && text && !current),
+   searchError: current?.status === 'failed' ? current.error : '',
+   refresh: () => setAttempt(n => n + 1),
+ };
 }

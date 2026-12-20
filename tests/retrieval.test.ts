@@ -82,6 +82,56 @@ test("passage evidence search does not reuse unchanged titles or tags after its 
   assert.equal(current.results[0].excerpt, "Replacement evidence without the old claim.");
 });
 
+test("unindexed questions rank the saved passage with the strongest term coverage and ignore metadata and repeated weak matches", async () => {
+  const { searchEvidence } = await import("../lib/retrieval");
+  const owner = "question-reader";
+  const question = "How did Vera Rubin measure galaxy rotation?";
+  for (const [id, title, text] of [
+    ["paper", "Observations", "Vera Rubin measured galaxy rotation with a spectrograph."],
+    ["context", "Astronomy", "Vera Rubin and the history of galaxy research."],
+    ["metadata", question, "An overview."],
+    ["noise", "Unrelated", "Galaxy galaxy galaxy galaxy galaxy galaxy."],
+  ]) {
+    await shelveForUser(owner, { id, title }, {
+      id, title, blocks: [{ id: "body", type: "p", runs: [{ text }] }],
+    });
+  }
+  const result = await searchEvidence(owner, { query: question });
+  assert.equal(result.semanticStatus, "pending");
+  assert.deepEqual(result.results.map(item => item.itemId), ["paper", "context"]);
+  assert.ok(result.results.every(item => item.lexical && !item.semantic));
+  assert.equal(result.results[0].originalUrl, null);
+  const quoted = await searchEvidence(owner, { query: '"Vera Rubin" -rotation' });
+  assert.deepEqual(quoted.results.map(item => item.itemId), ["context"]);
+});
+
+test("a short question keeps the term that distinguishes the requested subject", async () => {
+  const { searchEvidence } = await import("../lib/retrieval");
+  await shelveForUser("subject-reader", { id: "water", title: "Water" }, {
+    id: "water", title: "Water", blocks: [{
+      id: "body", type: "p", runs: [{ text: "The freezing point of water depends on pressure." }],
+    }],
+  });
+  const find = (subject: string) => searchEvidence("subject-reader", {
+    query: `What is the freezing point of ${subject}?`, semantic: false,
+  });
+  assert.deepEqual((await find("silver")).results, []);
+  assert.equal((await find("water")).results[0]?.itemId, "water");
+});
+
+test("a repeated passage cannot crowd out a different excerpt from the same source", async () => {
+  const { searchEvidence } = await import("../lib/retrieval");
+  const repeated = "Rainwater collection. Rainwater collection.";
+  const distinct = "Rainwater collection requires a suitable roof.";
+  await shelveForUser("repetition-reader", { id: "guide", title: "Guide" }, {
+    id: "guide", title: "Guide", blocks: [repeated, repeated, distinct].map((text, n) => ({
+      id: "part-" + n, type: "p", runs: [{ text }],
+    })),
+  });
+  const found = await searchEvidence("repetition-reader", { query: "Rainwater collection", semantic: false });
+  assert.deepEqual(found.results.map(item => item.address.blockId), ["part-0", "part-2"]);
+});
+
 test("multiword prefix search ranks distinct term coverage above repetition and includes current metadata matches", async () => {
   const { searchEvidence } = await import("../lib/retrieval");
   const owner = "prefix-ranking-reader";
@@ -303,6 +353,12 @@ test("the shared durable processing operation indexes curated passages and ranks
         assert.equal(result.mode, "hybrid");
         assert.equal(result.results[0].itemId, f.id, query);
         assert.equal(result.results[0].excerpt, f.text);
+        if (query.startsWith('"'))
+          assert.deepEqual(
+            result.results.map((item) => item.itemId),
+            [f.id],
+            "semantic neighbors cannot satisfy an explicit phrase",
+          );
       }
     assert.deepEqual(
       (
@@ -1054,4 +1110,18 @@ test("zero-progress embedding timeouts block paid replay while retaining saved l
     Date.now = originalNow;
     AbortSignal.timeout = originalTimeout;
   }
+});
+
+test("natural questions can match inflected verbs while exact phrases stay literal", async () => {
+  const { searchEvidence } = await import("../lib/retrieval");
+  const owner = "inflection-reader";
+  for (const [id, text] of [["bird", "A finch builds a nest above the orchard gate."],
+    ["noise", "A finch visits the nest of another bird."]]) {
+    await shelveForUser(owner, { id, title: id }, {
+      id, title: id, blocks: [{ id: "body", type: "p", runs: [{ text }] }],
+    });
+  }
+  const find = (query: string) => searchEvidence(owner, { query, semantic: false });
+  assert.deepEqual((await find("Where does a finch build a nest?")).results.map(item => item.itemId), ["bird"]);
+  assert.deepEqual((await find('"finch build"')).results, []);
 });

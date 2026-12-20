@@ -2,13 +2,11 @@
 import Link from "next/link";
 import { SignInButton } from "@clerk/nextjs";
 import { ArrowUpRight, BookOpen } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { useLibraryRequest } from "./useLibraryRequest";
 import { askSavedLibrary } from "@/lib/library-answer-client";
 import { answerRetrievalNotice } from "@/lib/library-answer-format";
-import type {
-  AnswerOptions,
-  LibraryAnswer as Answer,
-} from "@/lib/library-answer";
+import type { AnswerOptions } from "@/lib/library-answer";
 /** Rendering, local presentation state and event wiring. Answer rules live in the shared library module. */
 export function LibraryAnswer({
   owner,
@@ -20,41 +18,11 @@ export function LibraryAnswer({
   presentation?: "library" | "home";
 }) {
   const [question, setQuestion] = useState("");
-  const [result, setResult] = useState<Answer | null>(null);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const controller = useRef<AbortController | null>(null);
-  const identity = JSON.stringify(filters);
-  useEffect(() => {
-    controller.current?.abort();
-    setResult(null);
-    setError("");
-    setBusy(false);
-    return () => controller.current?.abort();
-  }, [owner, identity]);
-  async function run() {
-    if (!owner || busy || !question.trim()) return;
-    controller.current?.abort();
-    const current = new AbortController();
-    controller.current = current;
-    setResult(null);
-    setError("");
-    setBusy(true);
-    try {
-      const answer = await askSavedLibrary(
-        { ...filters, query: question },
-        current.signal,
-      );
-      if (!current.signal.aborted) setResult(answer);
-    } catch (e) {
-      if (!current.signal.aborted)
-        setError(
-          e instanceof Error ? e.message : "Library answer unavailable.",
-        );
-    } finally {
-      if (!current.signal.aborted) setBusy(false);
-    }
-  }
+  const { busy, result, error, run } = useLibraryRequest(
+    owner, { ...filters, query: question }, askSavedLibrary, "Library answer unavailable.",
+  );
+  const citations = new Map(result?.citations.map(source => [source.id, source]));
+  const sources = result?.matches ?? result?.citations ?? [];
   return (
     <section
       className={presentation === "home" ? "home-answer" : "library-answer-panel"}
@@ -83,13 +51,7 @@ export function LibraryAnswer({
             maxLength={1000}
             placeholder={presentation === "home" ? "Ask anything about what you’ve saved…" : "What have I saved about…?"}
             value={question}
-            onChange={(event) => {
-              controller.current?.abort();
-              setBusy(false);
-              setResult(null);
-              setError("");
-              setQuestion(event.target.value);
-            }}
+            onChange={(event) => setQuestion(event.target.value)}
           />
         </label>
         {owner ? <button
@@ -125,9 +87,11 @@ export function LibraryAnswer({
               <p key={index} className="whitespace-pre-wrap">
                 {claim.text}{" "}
                 {claim.citationIds.map((id) => {
-                  const source = result.citations.find((c) => c.id === id)!;
+                  const source = citations.get(id);
+                  if (!source) return null;
                   return (
                     <Link
+                      prefetch={false}
                       className="library-answer-citation mr-2 underline"
                       key={id}
                       href={source.readUrl}
@@ -147,19 +111,19 @@ export function LibraryAnswer({
               ))}
             </ul>
           )}
-          {(result.matches ?? result.citations).length > 0 && (
+          {sources.length > 0 && (
             <details className="library-answer-sources mt-4" open>
               <summary className="cursor-pointer font-medium">
                 Retrieved saved passages
               </summary>
               <ol className="mt-3 space-y-4">
-                {(result.matches ?? result.citations).map((source) => (
+                {sources.map((source) => (
                   <li key={source.id} className="library-answer-source">
-                    <Link className="underline" href={source.readUrl}>
+                    <Link prefetch={false} className="underline" href={source.readUrl}>
                       [{source.id}] {source.title}
                     </Link>
                     {source.author && <span> · {source.author}</span>}
-                    {result.citations.some(citation => citation.id === source.id) && <span> · Cited in answer</span>}
+                    {citations.has(source.id) && <span> · Cited in answer</span>}
                     <p className="mt-1 whitespace-pre-wrap">{source.excerpt}</p>
                     <p className="mt-1 text-xs text-ink-3">
                       {source.contentType} · revision {source.sourceRevision} ·

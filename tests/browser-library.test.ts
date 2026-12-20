@@ -223,6 +223,79 @@ test("library answer transport binds the intended account and discards an answer
   await assert.rejects(pending,/Account changed/);
 });
 
+test("the answer client rejects ambiguous citations and mismatched saved passages", async () => {
+  const { askSavedLibrary } = await import("../lib/library-answer-client");
+  const { EMBEDDING_CONTRACT } = await import("../lib/retrieval-contract");
+  store.useStore.getState().activateAccount("answer-citations");
+  const citation = {
+    id: "E1", itemId: "scope", sourceRevision: 1, title: "Calibration", contentType: "document",
+    originalUrl: "https://example.org/document.pdf",
+    coverage: { status: "partial", reason: "Missing page 2", totalPages: 2, parsedPages: [1], missingPages: [2] },
+    excerpt: "Use Vega", address: { blockId: "b1", start: 0, end: 8, offsetUnit: "unicode-code-point" },
+    readUrl: "/read/scope?passage=b1&revision=1", score: 1, lexical: true, semantic: false,
+  };
+  const answer = {
+    status: "answered", claims: [{ text: "Use Vega", citationIds: ["E1"] }],
+    citations: [citation], matches: [citation], gaps: [], notice: "Saved evidence",
+    retrieval: { mode: "lexical", semanticStatus: "disabled", contract: EMBEDDING_CONTRACT },
+  };
+  const ask = () => askSavedLibrary({ query: "How do I calibrate?" });
+  const nativeFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => Response.json(answer);
+    assert.deepEqual(await ask(), answer);
+    // The answer endpoint omits a bare PDF URL but preserves the internal saved passage.
+    const pdf = { ...citation, originalUrl: undefined };
+    globalThis.fetch = async () => Response.json({ ...answer, citations: [pdf], matches: [pdf] });
+    const saved = await ask();
+    assert.equal(saved.citations[0].readUrl, citation.readUrl);
+    assert.equal(saved.matches?.[0].readUrl, citation.readUrl);
+    assert.equal(saved.citations[0].originalUrl, undefined);
+    assert.equal(saved.matches?.[0].originalUrl, undefined);
+
+    for (const invalid of [
+      { ...citation, score: undefined },
+      { ...citation, lexical: undefined },
+      { ...citation, semantic: undefined },
+      { ...citation, address: { ...citation.address, offsetUnit: undefined } },
+      { ...citation, address: { ...citation.address, offsetUnit: "utf8" } },
+      { ...citation, address: { ...citation.address, wholePost: "yes" } },
+      { ...citation, coverage: { ...citation.coverage, missingPages: ["2"] } },
+      { ...citation, coverage: { ...citation.coverage, verification: "unknown" } },
+    ]) {
+      globalThis.fetch = async () => Response.json({ ...answer, citations: [invalid], matches: [invalid] });
+      await assert.rejects(ask(), /Invalid library answer response/);
+    }
+    for (const contract of [undefined, {}, { ...EMBEDDING_CONTRACT, dimensions: 123 }]) {
+      globalThis.fetch = async () => Response.json({ ...answer, retrieval: { ...answer.retrieval, contract } });
+      await assert.rejects(ask(), /Invalid library answer response/);
+    }
+    for (const change of [
+      { matches: [{ ...citation, contentType: "post" }] },
+      { matches: [{ ...citation, coverage: { status: "complete" } }] },
+      { matches: [{ ...citation, coverage: { ...citation.coverage, reason: "Missing other pages" } }] },
+      { matches: [{ ...citation, coverage: { ...citation.coverage, verification: "agent_reported" } }] },
+      { matches: [{ ...citation, coverage: { ...citation.coverage, missingPages: [1] } }] },
+      { matches: [{ ...citation, originalUrl: "https://example.org/other.pdf" }] },
+      { matches: [{ ...citation, excerpt: "Use Polaris" }] },
+      { matches: [{ ...citation, address: { ...citation.address, page: 4 } }] },
+      { claims: [{ text: "Use Vega", citationIds: ["E1", "E1"] }] },
+      { citations: [citation, { ...citation, id: "E2" }], matches: undefined },
+      { matches: [] },
+      { citations: [citation, { ...citation, title: "Duplicate ID" }] },
+      { matches: [citation, citation] },
+      { citations: [null] },
+      { claims: [null] },
+    ]) {
+      globalThis.fetch = async () => Response.json({ ...answer, ...change });
+      await assert.rejects(ask(), /Invalid library answer response/);
+    }
+  } finally {
+    globalThis.fetch = nativeFetch;
+    store.useStore.getState().activateAccount(null);
+  }
+});
+
 test("retired speech and historical key-needed errors render unavailable or budget navigation without a provider key prompt",async()=>{
   const {createElement}=await import("react");const {renderToStaticMarkup}=await import("react-dom/server");
   const {ListenButton}=await import("../components/reader/Listen");const {ImportBar}=await import("../components/landing/ImportBar");
@@ -532,5 +605,35 @@ test('a large library renders a small initial window while retaining the full it
     assert(cards.length>0&&cards.length<80,`Expected a bounded initial ${view} window, got ${cards.length} rows`);
     assert.equal(cards[0].getAttribute('aria-setsize'),'2166');assert.equal(cards[0].getAttribute('aria-posinset'),'1');
     assert.equal(document.querySelector('a[href="/read/window-0"]')?.getAttribute('aria-label'),'Read Saved item 0');
+  }
+});
+
+test("a stopped reader request cannot overwrite a newer retry or remove its stop control", async () => {
+  const { indexArticle } = await import("../lib/doc");
+  const { startGloss, stopGloss, retry } = await import("../lib/ask");
+  store.useStore.getState().activateAccount(null);
+  const ix = indexArticle({ id: crypto.randomUUID(), title: "Retry note", origin: "paste",
+    blocks: [{ id: "b1", type: "p", runs: [{ text: "Saved text." }] }] });
+  const previous = globalThis.fetch;
+  const pending: { signal: AbortSignal; resolve: (response: Response) => void }[] = [];
+  globalThis.fetch = async (_url, init) => new Promise<Response>(resolve => {
+    pending.push({ signal: init!.signal!, resolve });
+  });
+  try {
+    const id = startGloss(ix, { action: "ask", question: "Summarize." });
+    stopGloss(id);
+    retry(ix, id);
+    assert.ok(pending[0].signal.aborted);
+    pending[0].resolve(Response.json({ error: "Old request failed." }, { status: 500 }));
+    await new Promise(resolve => setImmediate(resolve));
+    const turn = store.useStore.getState().glosses[ix.article.id].find(g => g.id === id)!.turns.at(-1)!;
+    assert.equal(turn.error, undefined);
+    assert.equal(turn.streaming, true);
+    stopGloss(id);
+    assert.ok(pending[1].signal.aborted);
+  } finally {
+    for (const request of pending) request.resolve(Response.json({}, { status: 500 }));
+    await new Promise(resolve => setImmediate(resolve));
+    globalThis.fetch = previous;
   }
 });

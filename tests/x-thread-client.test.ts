@@ -49,3 +49,23 @@ test('a retained thread pass is resumed before checking newly imported anchors o
  await runXSync('start',6,()=>{},new AbortController().signal);
  assert.deepEqual(bodies.map(b=>b.action),['start','threads:resume','threads:step','threads:start']);assert.equal(bodies[1].maxRequests,5);assert.equal(bodies[3].maxRequests,2);assert.equal(bodies[3].afterRunId,'old-threads');
 });
+
+test('leaving during the thread status check keeps the retained thread run unchanged', async () => {
+  useStore.getState().activateAccount('thread-status-reader');
+  const controller = new AbortController();
+  const actions: string[] = [];
+  globalThis.fetch = async (url, options) => {
+    if (String(url).includes('kind=threads')) {
+      controller.abort();
+      return Response.json({ threadRun: { id: 'retained', state: 'limited', requests: 3 } });
+    }
+    const { action } = JSON.parse(String(options?.body));
+    actions.push(action);
+    return Response.json({
+      run: { id: 'bookmarks', state: 'exhausted', requests: 1, requestLimit: 5 },
+      threadRun: { id: 'retained', state: 'active', requests: 3 },
+    });
+  };
+  await runXSync('start', 5, () => {}, controller.signal);
+  assert.deepEqual(actions, ['start']);
+});

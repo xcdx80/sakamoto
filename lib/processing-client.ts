@@ -162,26 +162,6 @@ export function watchLibraryProcessing(owner: string, listener: ProcessingListen
   };
 }
 
-export async function linkedDiscoveries(itemId: string, after = "") {
-  const owner = useStore.getState().scope,
-    epoch = accountEpoch();
-  if (!owner) return { sources: [], next: null };
-  const response = await fetch(
-    "/api/articles/" +
-      encodeURIComponent(itemId) +
-      "/discoveries" +
-      (after ? "?after=" + encodeURIComponent(after) : ""),
-    { headers: { "X-Sakamoto-Owner": owner } },
-  );
-  if (accountEpoch() !== epoch) throw new Error("Account changed.");
-  if (!response.ok)
-    throw new Error("Could not load linked-source discoveries.");
-  return response.json() as Promise<{
-    sources: import("./processing").LinkedDiscovery[];
-    next: string | null;
-  }>;
-}
-
 /** Supply text to the retained job, preserving canonical identity and discovery links. */
 export async function supplyLinkedText(jobId:string,text:string,title?:string) {
  const owner=useStore.getState().scope, epoch=accountEpoch();

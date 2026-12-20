@@ -5,7 +5,14 @@ import { normalizeXPage, type ImportedPost } from './bookmark-normalize';
 import { xAccess } from './x-credentials';
 import { xApi, XApiError } from './x-api';
 import { applyBookmarkOrder, planBookmarkOrder, type BookmarkOrderEntry } from './bookmark-order';
-type Run=Record<string,any>;
+type PendingBookmarkPage = {
+ posts: ImportedPost[];
+ next: string | null;
+ reachedCheckpoint: boolean;
+ order?: BookmarkOrderEntry[];
+ retry?: string;
+};
+
 export async function xSyncStatus(owner:string){
  const [r]=await db().query('select run_id,state,mode,page_size,completion_reason,requests,request_limit,pages,received,counts,retry_at,error,updated_at from x_bookmark_runs where user_id=$1',[owner]);
  return {run:r?{id:r.run_id,state:r.state,mode:r.mode,pageSize:r.page_size,completionReason:r.completion_reason,requests:r.requests,requestLimit:r.request_limit,pages:r.pages,received:r.received,counts:r.counts,retryAt:r.retry_at?new Date(r.retry_at).toISOString():null,error:r.error,updatedAt:new Date(r.updated_at).toISOString()}:null};
@@ -35,20 +42,22 @@ export async function resumeXSync(owner:string,maxPages:unknown){
 /** One bounded HTTP step: at most one paid API page and one acknowledged intake batch. */
 export async function stepXSync(owner:string){
  const lease=crypto.randomUUID();
- const [run]:Run[]=await db().query(`update x_bookmark_runs set lease_token=$2,lease_expires_at=now()+interval '120 seconds'
+ const [run]=await db().query(`update x_bookmark_runs set lease_token=$2,lease_expires_at=now()+interval '120 seconds'
  where user_id=$1 and state='active' and (retry_at is null or retry_at<=now()) and (lease_expires_at is null or lease_expires_at<now()) returning *`,[owner,lease]);
  if(!run)return xSyncStatus(owner);
  const update=async(sql:string,params:unknown[]=[])=>db().query(`update x_bookmark_runs set ${sql},updated_at=now() where user_id=$1 and lease_token=$2 and state='active' and lease_expires_at>clock_timestamp() returning run_id`,[owner,lease,...params]);
  try{
-  let pending=run.pending;
+  let pending: PendingBookmarkPage | null = run.pending;
+  let requests: number = run.requests;
   if(!pending){
-   if(run.requests>=run.request_limit){await update("state='limited',lease_token=null,lease_expires_at=null");return xSyncStatus(owner);}
+   if(requests>=run.request_limit){await update("state='limited',lease_token=null,lease_expires_at=null");return xSyncStatus(owner);}
    const access=await xAccess(owner,run.x_user_id);
    // Reserve the read attempt BEFORE dispatch, including network failures. The limit cannot be bypassed by retries.
    const reserved=await update('requests=requests+1');if(!reserved.length)return xSyncStatus(owner);
+   requests++;
    const page=await xApi.bookmarks(access,run.x_user_id,run.cursor,run.page_size),observedAt=new Date().toISOString();
-   const next=page.meta?.next_token??null;
-   if(next!==null&&(typeof next!=='string'||next.length>2048||next===run.cursor||run.seen_cursors.includes(next)))throw new Error('X repeated or returned an invalid cursor. The checkpoint is retained.');
+   const next: unknown = page.meta?.next_token ?? null;
+   if(next!==null&&(typeof next!=='string'||!next.trim()||next.length>2048||next===run.cursor||run.seen_cursors.includes(next)))throw new Error('X repeated or returned an invalid cursor. The checkpoint is retained.');
    const posts=normalizeXPage(page,observedAt);
    if(posts.length>run.page_size)throw new Error('X exceeded the page size. The checkpoint is retained.');
    const baseline=new Set<string>(run.baseline_post_ids);
@@ -59,11 +68,11 @@ export async function stepXSync(owner:string){
    // Persist the page before intake. Interrupted local batches resume without refetching the paid page.
    if(!(await update('pending=$3::jsonb,batch_offset=0,retry_at=null,head_post_id=coalesce(head_post_id,$4)',[JSON.stringify(pending),posts[0]?.postId??null])).length)return xSyncStatus(owner);
   }
-  const posts=pending.posts as ImportedPost[],observedAt=new Date(run.order_at).toISOString();
+  const posts=pending.posts,observedAt=new Date(run.order_at).toISOString();
   if(!pending.order){
    const checkpoint=posts.findIndex(post=>post.postId===run.checkpoint_post_id);
    const promote=run.mode==='routine'&&run.checkpoint_post_id?(checkpoint<0?posts.length:checkpoint):0;
-   pending={...pending,order:await planBookmarkOrder(owner,{postIds:posts.map(post=>post.postId),observedAt},run.order_before,promote)};
+   pending.order=await planBookmarkOrder(owner,{postIds:posts.map(post=>post.postId),observedAt},run.order_before,promote);
    if(!(await update('pending=$3::jsonb',[JSON.stringify(pending)])).length)return xSyncStatus(owner);
   }
   const batch=bookmarkBatch(posts,run.batch_offset),offset=run.batch_offset+batch.length,done=offset>=posts.length;
@@ -74,13 +83,13 @@ export async function stepXSync(owner:string){
    await update('pending=$3::jsonb',[JSON.stringify({...pending,retry:crypto.randomUUID()})]);
    throw new Error('Some X posts were rejected. Inspect the receipts before resuming this page.');
   }
-  const order=(pending.order as BookmarkOrderEntry[]).slice(run.batch_offset,offset);
+  const order=pending.order.slice(run.batch_offset,offset);
   await applyBookmarkOrder(owner,order,observedAt,{runId:run.run_id,token:lease});
   if(!(await update('order_before=$3',[order.at(-1)?.savedAt??run.order_before])).length)return xSyncStatus(owner);
   const counts={...run.counts};for(const [name,n] of Object.entries(receipt.delivery.counts))counts[name]=(counts[name]??0)+Number(n);
   if(done){
    const completionReason=!pending.next?'source_exhausted':pending.reachedCheckpoint?'checkpoint':null;
-   const state=completionReason?'exhausted':run.requests+(run.pending?0:1)>=run.request_limit?'limited':'active';
+   const state=completionReason?'exhausted':requests>=run.request_limit?'limited':'active';
    // Publishing the next checkpoint and completing the acknowledged page are atomic
    // and fenced by the same lease. Failed/limited runs never advance it.
    await db().query(`with finished as (

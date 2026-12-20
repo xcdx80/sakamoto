@@ -50,7 +50,7 @@ export async function collectProductionEvidence(owner: string, brief: Production
       const excerpt = boundedText(passage.excerpt, remaining);
       remaining -= Buffer.byteLength(excerpt);
       evidence.push({ id: `E${evidence.length + 1}`, itemId: passage.itemId, sourceRevision: passage.sourceRevision,
-        title: passage.title, author: passage.author, excerpt, originalUrl: passage.originalUrl,
+        title: passage.title, author: passage.author, excerpt, originalUrl: passage.originalUrl ?? undefined,
         address: { ...passage.address }, readUrl: passage.readUrl,
         publishedAt: dates.find(row => row.id === passage.itemId && row.source_revision === passage.sourceRevision)?.published ?? undefined,
         kind: "saved_source" });

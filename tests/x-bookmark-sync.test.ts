@@ -313,3 +313,41 @@ test('a restart cannot publish a stale initial policy if another request complet
   await pool.query('drop trigger if exists pause_sync_start_fixture on x_bookmark_runs');blocker.release();configureXTransport();
  }
 });
+
+test('an incomplete bookmark page cannot complete a run or advance its checkpoint', async () => {
+  process.env.X_CLIENT_ID = 'fixture-client';
+  process.env.X_CREDENTIAL_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
+  process.env.NEXT_PUBLIC_SITE_URL = 'https://sakamoto.test';
+  const owner = 'incomplete-page-' + crypto.randomUUID();
+  const cursors: (string | null)[] = [];
+  configureXTransport({
+    exchange: async () => ({access_token: 'access', expires_in: 7200}),
+    identity: async () => ({id: '777', username: 'account'}),
+    bookmarks: async (_access, _id, cursor) => {
+      cursors.push(cursor);
+      if (!cursor) return page(['901'], 'older');
+      if (cursors.length === 2) return {...page(['900']), meta: {result_count: 2}};
+      if (cursors.length === 3) return {...page(['900']), meta: {next_token: ''}};
+      return page(['900', '899']);
+    },
+  });
+  try {
+    await connected(owner);
+    await sync(owner, 'start', 4);
+    await sync(owner, 'step');
+    const interrupted = await sync(owner, 'step');
+    assert.equal(interrupted.state, 'blocked');
+    assert.equal(interrupted.received, 1);
+    await sync(owner, 'resume', 4);
+    const blankCursor = await sync(owner, 'step');
+    assert.equal(blankCursor.state, 'blocked');
+    assert.equal(blankCursor.received, 1);
+    await sync(owner, 'resume', 4);
+    const completed = await sync(owner, 'step');
+    assert.equal(completed.state, 'exhausted');
+    assert.equal(completed.received, 3);
+    assert.deepEqual(cursors, [null, 'older', 'older', 'older']);
+  } finally {
+    configureXTransport();
+  }
+});

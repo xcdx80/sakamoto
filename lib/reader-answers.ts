@@ -1,6 +1,5 @@
 /** Reader application module: authentication is handled by the caller; paid attempts are durable. */
-import type { ChatMessage } from "./models";
-import type { StreamEvent } from "./models";
+import type { ChatMessage, StreamEvent } from "./models";
 import {
   lunaRequest,
   LUNA_MODEL,
@@ -66,9 +65,9 @@ export async function* runReaderAttempt(
     if (error instanceof ProviderRejected) {
       await releaseRejectedPaidWork(prepared.reservation);
       finalized = true;
-    }
-    if (!(error instanceof ProviderRejected))
+    } else {
       await recordPaidFailure(prepared.reservation, error);
+    }
     throw error;
   } finally {
     if (!finalized) await markPaidWorkUncertain(prepared.reservation);

@@ -617,10 +617,18 @@ export const useStore = create<State>((set, get) => ({
   applyRemote: (c) =>
     set((st) => {
       let library = st.library;
-      for (const r of c.articles ?? []) {
-        library = library.filter((x) => x.id !== r.id);
-        if (r.deleted || !r.data) void dropDoc(r.id);
-        else library = [r.data, ...library];
+      if (c.articles?.length) {
+        // Each update moves its item to the front. Traverse newest first and
+        // remove all changed identities from the old shelf in one pass.
+        const changed = new Set<string>();
+        const incoming: LibraryItem[] = [];
+        for (let i = c.articles.length - 1; i >= 0; i--) {
+          const row = c.articles[i];
+          if (row.deleted || !row.data) void dropDoc(row.id);
+          else if (!changed.has(row.id)) incoming.push(row.data);
+          changed.add(row.id);
+        }
+        library = incoming.concat(library.filter(item => !changed.has(item.id)));
       }
 
       const merge = <T extends { id: string; createdAt: number }>(cur: Record<string, T[]>, rows: RemoteRow<T>[] = [], keep?: (t: T) => boolean) => {
